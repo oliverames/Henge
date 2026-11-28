@@ -3,6 +3,26 @@
 Tracking issue: `oliverames/Henge#21` ([Testing still needed for open upstream PRs](https://github.com/oliverames/Henge/issues/21))
 Latest status log: [docs/status-2026-11-13.md](docs/status-2026-11-13.md)
 
+## 2026-11-27 - Upstream sync, every open PR updated and tagged, iPad Retina fix
+
+**What changed**
+- Merged upstream main (#205, About This Mac device identity) into fork main as 36f8f41. Conflicts in Makefile, Machines.swift, henge-vm.h and SessionView.swift kept both sides; `test_vm_lifecycle` also needed `dt_fixup.o` on its link line (upstream's Makefile has the same gap). `make test` passes.
+- Fixed oliverames/Henge#26: a zoomed iPad asked macOS for 3176x2384 because the live resize used `UIScreen.scale` instead of `nativeScale`. New `RetinaSize.swift` with `make test-retina-size`; on main as 7befb73 and on upstream #190 as c3efa0f. Replied on #26; not tried on an iPad.
+- Upstream PRs: merged main into #139, #157, #178, #189 and #190; #139 now grows to 64/128/256/512 GiB to match #127 (323fdc3), as agreed with hazerbvisor. All 20 open PRs are MERGEABLE and each has a comment tagging @Leviidev in Oliver's voice. Removed tool-attribution lines from the bodies of #134, #139, #141, #142 and #144.
+- Deleted 9 local and 18 fork branches for closed PRs; SHAs in `henge-worktrees/deleted-branches-2026-11-27.txt`.
+
+**Decisions made**
+- Tag the maintainer on every open PR (Oliver's request). Agent comments were replaced, not edited, so the mention notifies.
+
+**Left off at**
+- NEW: oliverames/Henge#27, two security problems in upstream #205's device-tree fixup (header double fetch, scan thread outliving teardown). Not fixed yet; Oliver to choose fork fix, upstream PR, or both.
+- Still open: oliverames/Henge#21 device testing for the open upstream PRs.
+
+**Open questions**
+- Branches for #165, #171, #175 and #182 were deleted on content matching rather than patch-id matching; check the restore list if anything seems missing.
+
+---
+
 ## 2026-11-14 (later) - Research notes upstream
 
 **What changed**
