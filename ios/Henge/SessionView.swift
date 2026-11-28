@@ -766,6 +766,14 @@ struct SessionView: View {
         // Fit and Retina follow the space the Mac is shown in; a size picked for speed or 16:9 stays as picked.
         HengeLog.log("display", "corner radius \(Device.displayCornerRadius) pt")
         display.begin(screen: mac.screen, follows: mac.isRetina || mac.screen == Device.fitting(for: mac), retina: mac.isRetina)
+        if mac.reportHostIdentity == true {
+            let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
+            henge_vm_set_identity(Device.chipName, Device.marketingName,
+                                  mac.reportHostModelID == true ? modelID : nil)
+            HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
+        } else {
+            henge_vm_set_identity(nil, nil, nil)
+        }
         var rc: Int32 = -1
         if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
             HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")

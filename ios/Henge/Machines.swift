@@ -28,6 +28,12 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screen: (width: Int, height: Int) {
         isRetina ? Device.retinaScreen(fill: fillScreen ?? true) : (screenWidth ?? 1920, screenHeight ?? 1080)
     }
+    /// About This Mac reports the device Henge runs on (its name and chip) instead of the
+    /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
+    var reportHostIdentity: Bool?
+    /// With reportHostIdentity: also report the device's model identifier (hw.model).
+    /// Experimental — it may bring the device's icon, and may confuse macOS.
+    var reportHostModelID: Bool?
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
     var directory: URL { Machines.directory(for: id) }
