@@ -15,7 +15,7 @@ Latest status log: [docs/status-2026-11-13.md](docs/status-2026-11-13.md)
 - Tag the maintainer on every open PR (Oliver's request). Agent comments were replaced, not edited, so the mention notifies.
 
 **Left off at**
-- NEW: oliverames/Henge#27, two security problems in upstream #205's device-tree fixup (header double fetch, scan thread outliving teardown). Not fixed yet; Oliver to choose fork fix, upstream PR, or both.
+- Resolved this session: oliverames/Henge#27, two security problems in upstream #205's device-tree fixup. Fixed on main in 6bc9158 (header read once into `HvDtbHeader`, scan thread joined in `hv_vm_destroy` and before a new start) and sent upstream as Leviidev/Henge#232 (branch `upstream-dt-fixup-safety`, which also links `dt_fixup.o` into upstream's `test_vm_lifecycle`). Upstream has no SECURITY.md and private reporting is off, so a public PR was the route. Verified: `test_dt_fixup` clean under ASan; an old-code control hit heap-use-after-free, and `test_vm_lifecycle` segfaulted (rc 139) on the old code and passes now; `make test` passes on fork main and on upstream main.
 - Still open: oliverames/Henge#21 device testing for the open upstream PRs.
 
 **Open questions**
