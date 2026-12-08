@@ -223,7 +223,7 @@ What happened: the macOS 27.2 restore finished, I started the Mac with 6 GB of g
 
 ## 6. Why Safari showed blank pages on macOS 27
 
-README and Install tab used to warn that Safari's pages may stay blank on 27. The cause is in how multi-plane surfaces were handled. The full write-up is in `docs/duo/safari-notes.md`; this is the short version with the facts I'd want next to the code.
+README and Install tab used to warn that Safari's pages may stay blank on 27. The cause is in how multi-plane surfaces were handled.
 
 - **Confirmed.** macOS 27's WebKit draws page tiles into `b3a8` surfaces (`kCVPixelFormatType_30RGBLE_8A_BiPlanar`: plane 0 is 10-10-10 RGB, plane 1 is 8-bit alpha) in its GPU process, and WindowServer composites them. In the Duo logs the layout was plane 0 at offset 0 with 1536-byte rows and 352 rows, plane 1 at offset 540,672 with 512-byte rows.
 - **Confirmed from code.** Henge drew one-plane surfaces straight into the guest's pages (textures sit on a buffer that aliases the pages by `vm_remap`). A multi-plane surface got its own host IOSurface. Guest pixels were copied in when a sampled hash changed, and **nothing copied the GPU's drawing back** (`synchronize` and `page:toGuest:` cover only guest-backed objects).

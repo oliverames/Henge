@@ -137,7 +137,7 @@ Consequences: the maximum is 12 pt, and only when (a) `supports_secure_indicator
 What to do instead (host side, outside the guest):
 1. Present the guest in a rectangle that is inside the iPhone's rounded panel, or keep the full-panel mode and have Henge's presentation layer draw an opaque black corner mask of radius 177 Mac px plus a safe margin for the menu bar band. The Apple menu then needs about 76 to 177 px of horizontal clearance (at 32 px bar height; computed from a 177 px circle), which only the host can guarantee.
 2. If the guest must own the geometry, set a guest display mode narrower than the framebuffer so the unused columns sit under the physical corners.
-3. Do not spend more time on corner-radius properties: none of them feeds the layout.
+3. None of the corner-radius properties feeds the layout.
 
 ## 6. Confidence and gaps
 

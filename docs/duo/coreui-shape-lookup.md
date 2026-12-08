@@ -1,12 +1,10 @@
 # CoreUI display-shape lookup and Henge recovery/aux research
 
 Host: macOS 27.3 dyld shared cache (arm64e). Guest is 27.2; the host copy is used as a proxy (CoreUI differences between 27.2 and 27.3 not checked).
-Tools: `ipsw dyld disass` (symbols, `--vaddr`), `ipsw dyld macho CoreUI --strings` for CFSTRs, in-process ObjC runtime (ctypes) to get method IMPs. Scratch: /private/tmp/claude-501/-Users-oliverames-Developer/dd0bcb52-4e09-4bba-b6cd-00c5e9237670/scratchpad/agent-coreui/ (full.ann = annotated disassembly of the whole function).
+Tools: `ipsw dyld disass` (symbols, `--vaddr`), `ipsw dyld macho CoreUI --strings` for CFSTRs, in-process ObjC runtime (ctypes) to get method IMPs.
 
 ## 1. Files
-Copied 7 files (Eraserhead_1506/1665/1864/1964/1986/2234/2266.svg) to
-/Users/oliverames/Developer/Projects/henge/henge-worktrees/project-files/display-shapes/
-(/mnt/project-files does not exist on this Mac; that is the path.)
+The 7 files (Eraserhead_1506/1665/1864/1964/1986/2234/2266.svg) are in [display-shapes/](display-shapes/).
 Host `assetutil --info` of SystemAppearance.bundle/Contents/Resources/Assets.car lists exactly these seven Eraserhead_<N> names.
 
 ## 2. CoreUI: CUICreateDisplayShapeAndComputeCornerRadius (0x18f3cd0f8)

@@ -56,17 +56,13 @@ all reach macOS with AssistiveTouch off.
 
 ## Other mice
 
-Any mouse or trackpad works through GameController once AssistiveTouch is on (Oliver chose this as the route for
-non-Logitech mice on 2026-11-12). If a mouse connects with AssistiveTouch off and no vendor channel opens
+Any mouse or trackpad works through GameController once AssistiveTouch is on. If a mouse connects with AssistiveTouch off and no vendor channel opens
 within 8 s, Henge shows "Turn on AssistiveTouch to use this mouse with the Mac". AssistiveTouch draws its own
-pointer on the phone; Henge asks iOS to hide the pointer over the Mac (`UIPointerInteraction`, `.hidden()`),
-and whether an iPhone honors that is still being checked. While a Logitech mouse passes
+pointer on the phone; Henge asks iOS to hide the pointer over the Mac (`UIPointerInteraction`, `.hidden()`). While a Logitech mouse passes
 through HID++, Henge ignores GameController's copy of it, so no click arrives twice. Another brand's mouse
 can get the same treatment if it carries a vendor channel; its services show up in the log as
 `[mouse-bt] ... services: [...]`.
 
 Apple's Magic Mouse connects over Bluetooth Classic only, so on iPhone it needs AssistiveTouch. No public project
-was found (November 2026) that reads a mouse on iPhone without AssistiveTouch; iOS's private HID event client
+was found that reads a mouse on iPhone without AssistiveTouch; iOS's private HID event client
 needs Apple-only entitlements.
-
-Upstream PR for the Logitech route: branch `logitech-mouse-iphone` on the fork, cut from Leviidev/Henge main.

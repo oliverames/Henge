@@ -4,8 +4,6 @@ Host: MacBook Pro 14 (M2 Pro, J414s), macOS 27.3 (26C5035r), dyld shared cache a
 
 Labels: **PROVEN** = read in disassembly or observed live on this Mac. **INFERRED** = reasoning from proven pieces, with the missing link named.
 
-Scratch (scripts, symbolized disassemblies): host scratch, not kept (`slsym.dis` = symbolized SkyLight, `mba.dis` = MenuBarAgent, `ax3`/`axprobe` = AX probes, `modes` = mode lister, `ns.js` = NSScreen probe). Nothing on this Mac was changed: no defaults written, no mode switched.
-
 ## Short answer
 
 MacBooks do not inset the menu bar for their corners. The Apple menu item starts at a hard-coded 10 pt (glyph at about 20 pt) and the rightmost status item ends about 20 to 23 pt from the right edge. A MacBook's top corner arc is about 21 pt, so the fixed margins are enough there. On the Duo the arc is about 88 pt (in guest points at 2x), so the same margins put the Apple glyph about 18 pt inside the arc.

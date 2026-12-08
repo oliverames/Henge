@@ -1,6 +1,6 @@
 # Rounded corners: how macOS does it, and where Henge stands
 
-Notes from the work on fitting the Mac's screen to the iPhone Duo's inner panel (November 2026). The goal is macOS's own corner support, the same machinery a MacBook Pro uses, fed only through what Henge controls: the device tree and the paravirtual display. Changing locked macOS system files (the sealed system volume, `Assets.car`, authenticated-root) is ruled out.
+Notes from the work on fitting the Mac's screen to the iPhone Duo's inner panel. The goal is macOS's own corner support, the same machinery a MacBook Pro uses, fed only through what Henge controls: the device tree and the paravirtual display.
 
 ## The panel
 
@@ -39,19 +39,6 @@ Traced on a MacBook Pro 14 under macOS 27.3. The full write-up, with addresses a
 - Underscan insets all four sides, but only for displays QuartzCore treats as overscanned digital outputs. Whether the paravirtual display can qualify is unknown.
 - Spoofing the model, board, target or artwork subtype changes only the bar height and the notch, not the horizontal margins.
 
-### Recommended path
-
-Do the inset on the host. Henge advertises a 2848 x 1944 safe-aperture mode and presents it 1:1 at the bottom of the panel with a black band across the top (63 px for that mode; about 58 px is the minimum that clears the logo by 2 pt). That clears both the Apple logo and the clock and costs about 3% of the panel. An optional symmetric mode, 2778 x 1962 centered (about 37 px each side, 22 px top and bottom), clears all four corners for 4.8%.
-
-Duo tests, in order:
-
-1. Top band: advertise 2848 x 1944, offset the guest image down by 63 px and fill the strip black. Run `check` and `snap`, the JXA probe for `NSScreen.frame` and `safeAreaInsets`, and an AX probe of the Apple item and the rightmost status item. It passes when the Apple logo and the clock are fully visible.
-2. Symmetric inset: the same with a centered 2778 x 1962 mode.
-3. Underscan: boot with `HV_PVG_EXTERNAL=1`, set `CA_DISPLAY_OVERSCANNED=1` for WindowServer, then try an underscan of 0.025. It fails early if the paravirtual framebuffer has no digital-out modes.
-4. Privacy inset, disposable guest only: `/chosen chip-id` 0x8150 through `HV_ADT_PATCH` plus `CAEnableMedina`. Expect at most 12 pt.
-
-Island subtype 2266 and a `display-corner-radius` boot are no longer worth a Duo run: neither feeds horizontal layout.
-
 ## Testing without hands
 
 Autopilot (`ios/Henge/Autopilot.swift`) has `screen W H` (a simulated rotation or fold), `check NAME` (the panel view with its corners, Henge's pointer and controls, plus the numbers in henge.log) and `snap` at the live mode. A JXA probe over SSH reads the guest's side:
@@ -63,5 +50,4 @@ osascript -l JavaScript -e 'ObjC.import("AppKit"); var s=$.NSScreen.mainScreen; 
 ## Reference material
 
 - The CoreUI lookup disassembly is in [duo/coreui-shape-lookup.md](duo/coreui-shape-lookup.md), and the shipped Eraserhead SVGs are in [duo/display-shapes/](duo/display-shapes/).
-- The 2026-11-12 Duo test results are in [duo/test-results-2026-11-12.md](duo/test-results-2026-11-12.md). That file covers the code cache, shader cache, stale panic, Safari, JIT and mouse results, plus the list of tests that did not run.
 - The trace of corner radius readers is in [duo/corner-radius-readers.md](duo/corner-radius-readers.md). Its bottom line: no guest-visible input moves the menu bar away from a rounded corner. `display-corner-radius` is read only by MobileGestalt (`DeviceCornerRadius`, an 8-byte `/product` value, u32/u32), and only UIKit uses it. Menu bar insets come from the notch and a pixel-density table of at most 12 pt, so the remaining fix is host-side. The follow-up, [duo/menu-bar-corner-levers.md](duo/menu-bar-corner-levers.md), ranks the host-side options.

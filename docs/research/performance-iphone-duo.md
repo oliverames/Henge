@@ -212,6 +212,6 @@ Raw logs stay in my local `henge-worktrees` folder and are not in the repo. I ca
 - [duo]: `duo-results-2026-11-12/` (`RESULTS.md`, boots B, C0, C1, F).
 - [harness]: `harness/` (README, scripts, `runs/_sample/henge.log`, a 1,658 s run on an older build).
 - [logs13]: the fork's `logs/2026-11-13/` (`analysis-stats.tsv`, `runs/henge.log`).
-- My unpublished handoff notes of 2026-11-12 (items 13, 15, 19, 21, 22), the fork's `docs/status-2026-11-13.md`, and the tracking issue oliverames/Henge#21.
+- The tracking issue oliverames/Henge#21.
 - Builds: `build-baseline-perf-*.log`. A/B inputs: `tlb-ab-2026-11-12/`, `jit-ab-2026-11-12/`.
 - PR text: #134, #157, #176, #186 and issue #120 on Leviidev/Henge.

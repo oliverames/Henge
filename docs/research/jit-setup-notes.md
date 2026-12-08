@@ -2,7 +2,7 @@
 
 Upstream path: `docs/research/jit-setup-notes.md`. Written 2026-11-14.
 
-These notes cover how Henge gets JIT on iOS 27 and what went wrong along the way: TXM detection, RemotePairing port selection, LocalDevVPN routing, LiveContainer, and the address-space holds that broke macOS installs. Evidence comes from device logs on an iPhone Duo (iPhone19,4, A20 Pro, iOS 27.3) unless another source is named. Upstream main is `e98920c`. Device test runs from 2026-11-12 are in [`docs/duo/test-results-2026-11-12.md`](https://github.com/Leviidev/Henge/pull/193), which PR #193 adds; I don't repeat them here.
+These notes cover how Henge gets JIT on iOS 27 and what went wrong along the way: TXM detection, RemotePairing port selection, LocalDevVPN routing, LiveContainer, and the address-space holds that broke macOS installs. Evidence comes from device logs on an iPhone Duo (iPhone19,4, A20 Pro, iOS 27.3) unless another source is named. Upstream main is `e98920c`.
 
 I label each statement as observed (in a log or a PR thread), read from source, or inferred.
 
