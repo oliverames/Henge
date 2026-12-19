@@ -9,6 +9,8 @@ Run only the checks that cover what changed, then report them.
 
 ## Steps
 
+`scripts/check.sh` is the pre-PR gate: it runs every fast check (on Linux too) and the cloud Stop hook runs it before a session ends.
+
 1. Run the `make` target that covers the changed area:
 
    | Changed area | Command |
