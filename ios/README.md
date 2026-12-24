@@ -13,6 +13,9 @@ libslirp and glib for iOS). `HENGE_ENTITLEMENTS` picks the app's entitlements fi
 `project.yml` sets it and an environment variable does not override that), and to
 the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/package_ipa.sh`).
 
+`Henge.xcodeproj` is generated from `project.yml` and committed, so it opens in Xcode without `xcodegen`.
+The packager regenerates it; after adding, moving or removing a file, commit the regenerated project too.
+
 - **JIT**: on iOS 26+ (TXM) only an attached debugger can grant executable
   memory. Henge uses the same machinery as Husk: StikDebug, TrollStore, a
   jailbreak, or the built-in StikJIT helper (`HengeJITHelper.appex`, with
