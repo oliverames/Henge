@@ -33,6 +33,13 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      - name: Use the newest Xcode on the runner
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          sw_vers
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+
       - name: Check out Henge (this fork)
         uses: actions/checkout@v4
         with:

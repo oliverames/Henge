@@ -1,0 +1,51 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "Screenshots/**", repo.json]
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**/*.md", "Screenshots/**", repo.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Unit and engine tests
+    # xcode-27 is GitHub's newest macOS image (macOS 27); macos-latest is still macOS 26.
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use the newest Xcode on the runner
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          sw_vers
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+
+      - name: Install the libraries the engine links
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install libslirp pkg-config libzip libplist libusbmuxd libimobiledevice libimobiledevice-glue libtatsu
+
+      - name: Checks, unit tests and block-level engine tests
+        env:
+          HENGE_FULL: 1
+        run: bash scripts/check.sh
+
+      - name: VM lifecycle, networking and snapshots
+        if: ${{ !cancelled() }}
+        run: make -s test-vm-lifecycle
+
+      - name: Translation layer glue
+        if: ${{ !cancelled() }}
+        run: make -s test-tl-glue
