@@ -3,6 +3,7 @@
    so each call can be given its record directly, up against memory that cannot be read. No encoder reaches the GPU: calls
    get none, or one that notes what it was asked. Only the test of failures commits command buffers, with nothing in them. */
 #include "../devices/pvg_metal.m"
+#include "fuzz_pipelines.h"
 
 #include <malloc/malloc.h>
 #include <pthread.h>
@@ -46,7 +47,8 @@ uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) { return P_LIST *
 int hv_pvg_lite_old_driver(HvPvgLite *p) { return 0; }
 const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) { return mapping < 16 ? at_page(P_DESC) + mapping * 0x400 : NULL; }
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) { return NULL; }
-void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length) {}
+static unsigned commands_run;
+void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length) { commands_run++; }
 void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp) {}
 int hv_pvg_trace_on(void) { return 0; }
 
@@ -89,7 +91,7 @@ static HvObject *put_object(HvReplay *r, uint32_t ref, id object) {
 /* ---- records ---- */
 
 static void run_call(HvReplay *r, uint32_t tag, Rec rec) {
-    r->pipeline_set = r->tile_set = r->tess_factors = YES; /* draws and dispatches are read only then, and calls 116, 122 and 208 clear them */
+    r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = YES; /* draws and dispatches are read only then, and calls 116, 122 and 208 clear them */
     if (tag < 200) [r render:nil tag:tag rec:rec task:TASK];
     else if (tag < 300) [r compute:nil tag:tag rec:rec task:TASK];
     else if (tag < 400) [r blit:nil tag:tag rec:rec task:TASK];
@@ -108,7 +110,7 @@ static void test_short_records(HvReplay *r) {
         w32(p, lists[i] == 27 || lists[i] == 134 || lists[i] == 135 || lists[i] == 137 ? 16 : 0), w32(p + 4, 16);
         run_call(r, lists[i], (Rec){p, 12});
     }
-    r->pipeline_set = r->tile_set = r->tess_factors = NO;
+    r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
     puts("short records: ok");
 }
 
@@ -246,6 +248,15 @@ static void test_info_offsets(HvReplay *r) {
     p = tail(0x2c), image(p, 4, 4), w16(p + 22, MTLResourceStorageModePrivate), w32(p + 0x20, REF);
     [r info:451 rec:(Rec){p, 0x2c} task:TASK];
     CHECK(!untouched(region + PAGE, 16) && untouched(region, PAGE) && untouched(region + 2 * PAGE, PAGE), "a texture's size in a heap not told");
+
+    /* Calls of the other encoders are no questions */
+    memset(region, 0xaa, 3 * PAGE);
+    static const uint32_t others[] = {0, 110, 200, 301, 449};
+    for (uint32_t i = 0; i < sizeof others / sizeof *others; i++) {
+        p = tail(0x58), w32(p, REF), w32(p + 4, REF);
+        [r info:others[i] rec:(Rec){p, 0x58} task:TASK];
+        CHECK(untouched(region, 3 * PAGE), "call %u answered", others[i]);
+    }
 
     /* A buffer that is not there, and sizes no texture has */
     static const uint32_t refs[] = {0, 77};
@@ -481,6 +492,16 @@ static void test_surface_sizes(HvReplay *r) {
     show(r, 12);
     CHECK(!hv_pvg_metal_frame(m, &pixels, &w, &h) && w == 64 && h == 64, "a picture that fills its page is not shown");
     CHECK(!memcmp(pixels, at_page(P_PIXELS), PAGE), "other pixels shown");
+    /* Planes: where one starts, and that it is nowhere when it is not all within the surface */
+    static const struct { uint64_t from, row, h; BOOL ok; } planes[] = {
+        {0, 256, 64, YES}, {PAGE - 256, 256, 1, YES}, {PAGE - 256, 256, 2, NO}, {PAGE + 1, 256, 1, NO}, {~0ull - 255, 256, 1, NO}, {1ull << 63, 256, 1, NO}, {0, 256, 1ull << 56, NO}};
+    HvObject *s = [HvObject new];
+    s->mapped = at_page(P_PIXELS), s->alloc = PAGE, s->plane_count = 1;
+    for (uint32_t i = 0; i < sizeof planes / sizeof *planes; i++) {
+        s->plane_from[0] = planes[i].from, s->plane_row[0] = planes[i].row, s->plane_h[0] = planes[i].h;
+        CHECK(plane_at(s, 0) == (planes[i].ok ? at_page(P_PIXELS) + planes[i].from : NULL), "plane %u", i);
+    }
+    s->mapped = NULL;
     [r->surfaces removeAllObjects];
     puts("surface sizes: ok");
 }
@@ -596,7 +617,7 @@ static void test_kinds(HvReplay *r) {
     id<MTLFunction> kernel = [lib newFunctionWithName:@"k"];
     id render = rd.vertexFunction ? [d newRenderPipelineStateWithDescriptor:rd error:NULL] : nil, tile = rd.vertexFunction ? [d newRenderPipelineStateWithDescriptor:rd error:NULL] : nil;
     if (tile == render) tile = nil;
-    if (tile) objc_setAssociatedObject(tile, &tile_key, @YES, OBJC_ASSOCIATION_RETAIN); /* what makes one a tile pipeline here */
+    if (tile) objc_setAssociatedObject(tile, &kind_key, @(KIND_TILE), OBJC_ASSOCIATION_RETAIN); /* what makes one a tile pipeline here */
     id objects[KINDS] = {[d newBufferWithLength:4096 options:MTLResourceStorageModeShared], [d newTextureWithDescriptor:td], [d newHeapWithDescriptor:hd],
                          [d newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]], render, kernel ? [d newComputePipelineStateWithFunction:kernel error:NULL] : nil,
                          [d newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]], [d newFence], tile};
@@ -617,7 +638,7 @@ static void test_kinds(HvReplay *r) {
             if (calls[i].ref == 8 || calls[i].tag == 27 || calls[i].tag == 134) w32(p + calls[i].count_at, 1);
             w32(p + calls[i].ref, FIRST + k);
             NotedCalls *e = noted(calls[i].tag);
-            r->pipeline_set = r->tess_factors = YES;
+            r->pipeline_set = r->patches_set = r->tess_factors = YES;
             call_on(r, e, calls[i].tag, (Rec){p, 96});
             BOOL takes = calls[i].takes >> k & 1;
             CHECK(e->objects == takes && (!takes || e->object == objects[k]), "call %u with a %s: %u objects passed on", calls[i].tag, names[k], e->objects);
@@ -642,7 +663,7 @@ static void test_kinds(HvReplay *r) {
     for (int with_tile = 0; with_tile < 2; with_tile++) {
         if (!render || !tile) { puts("kinds of pipeline: skipped, this device made none"); break; }
         NotedCalls *e = noted(0);
-        r->pipeline_set = r->tile_set = NO;
+        r->pipeline_set = r->patches_set = r->tile_set = NO;
         uint8_t *p = tail(4);
         w32(p, FIRST + (with_tile ? 8 : 4));
         call_on(r, e, 116, (Rec){p, 4});
@@ -650,12 +671,165 @@ static void test_kinds(HvReplay *r) {
         call_on(r, e, 1, (Rec){tail(8), 8});
         CHECK(e->count == (with_tile ? 0u : 1u), "a draw with a %s pipeline", with_tile ? "tile" : "render");
         e->count = 0;
-        call_on(r, e, 155, (Rec){tail(24), 24});
+        p = tail(24), w64(p, 1), w64(p + 8, 1), w64(p + 16, 1);
+        call_on(r, e, 155, (Rec){p, 24});
         CHECK(e->count == (with_tile ? 1u : 0u), "a tile dispatch with a %s pipeline", with_tile ? "tile" : "render");
     }
-    r->pipeline_set = r->tile_set = r->tess_factors = NO;
+    r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
     [r->tasks removeAllObjects];
     puts("kinds: ok");
+}
+
+/* Draws and dispatches: counts, sizes and places in a buffer of 64 bytes, at their limits and past them */
+static void test_draws(HvReplay *r) {
+    enum { BUFFER = 30, B = BUFFER };
+    static const struct { uint32_t tag, size; struct { uint32_t at, bytes; uint64_t v; } f[7]; BOOL ok; } draws[] = {
+        {6, 24, {{4, 4, B}, {8, 8, 32}}, YES}, {6, 24, {{4, 4, B}, {8, 8, 33}}, NO}, {6, 24, {{2, 2, 1}, {4, 4, B}, {8, 8, 16}}, YES}, {6, 24, {{2, 2, 1}, {4, 4, B}, {8, 8, 17}}, NO},
+        {6, 24, {{4, 4, B}, {8, 8, 1}, {16, 8, 62}}, YES}, {6, 24, {{4, 4, B}, {8, 8, 1}, {16, 8, 64}}, NO}, {6, 24, {{4, 4, B}, {8, 8, 1ull << 63}}, NO}, {6, 24, {{4, 4, B}, {8, 8, 2}, {16, 8, ~0ull - 1}}, NO},
+        {7, 12, {{4, 4, B}, {8, 2, 32}}, YES}, {7, 12, {{4, 4, B}, {8, 2, 32}, {10, 2, 2}}, NO},
+        {8, 32, {{4, 4, B}, {8, 8, 32}, {24, 8, 1}}, YES}, {8, 32, {{4, 4, B}, {8, 8, 33}, {24, 8, 1}}, NO},
+        {9, 14, {{4, 4, B}, {8, 2, 32}, {12, 2, 1}}, YES}, {9, 14, {{4, 4, B}, {8, 2, 33}, {12, 2, 1}}, NO},
+        {10, 48, {{4, 4, B}, {8, 8, 32}, {16, 8, 16}, {24, 8, 1}}, YES}, {10, 48, {{4, 4, B}, {8, 8, 32}, {16, 8, 17}, {24, 8, 1}}, NO}, {28, 48, {{4, 4, B}, {8, 8, 66}, {24, 8, 1}}, NO},
+        {11, 18, {{4, 4, B}, {8, 2, 32}, {10, 2, 16}, {12, 2, 1}}, YES}, {11, 18, {{4, 4, B}, {8, 2, 32}, {10, 2, 17}, {12, 2, 1}}, NO}, {29, 18, {{4, 4, B}, {8, 2, 66}, {12, 2, 1}}, NO},
+        {16, 16, {{0, 4, B}, {8, 8, 48}}, YES}, {16, 16, {{0, 4, B}, {8, 8, 49}}, NO}, {16, 16, {{0, 4, B}, {8, 8, ~0ull - 7}}, NO},
+        {17, 28, {{4, 4, B}, {8, 4, B}, {20, 8, 44}}, YES}, {17, 28, {{4, 4, B}, {8, 4, B}, {20, 8, 45}}, NO}, {17, 28, {{4, 4, B}, {8, 4, B}, {12, 8, 64}}, NO},
+        /* Patches: their numbers in the buffer, 4 bytes each, and up to 32 control points */
+        {12, 46, {{8, 8, 16}, {16, 4, B}, {44, 2, 32}}, YES}, {12, 46, {{8, 8, 16}, {16, 4, B}, {44, 2, 33}}, NO}, {12, 46, {{8, 8, 17}, {16, 4, B}}, NO}, {12, 46, {{0, 8, 8}, {8, 8, 9}, {16, 4, B}}, NO},
+        {12, 46, {{0, 8, ~0ull}, {8, 8, 2}, {16, 4, B}}, NO}, {12, 46, {{8, 8, 1}, {16, 4, B}, {20, 8, 68}}, NO}, {12, 46, {{8, 8, 1000}, {44, 2, 3}}, YES},
+        {13, 16, {{2, 2, 16}, {4, 4, B}, {14, 2, 3}}, YES}, {13, 16, {{2, 2, 17}, {4, 4, B}, {14, 2, 3}}, NO}, {13, 16, {{2, 2, 1}, {14, 2, 33}}, NO},
+        {14, 58, {{8, 8, 16}, {16, 4, B}, {28, 4, B}, {32, 8, 62}, {56, 2, 3}}, YES}, {14, 58, {{8, 8, 17}, {16, 4, B}, {28, 4, B}, {56, 2, 3}}, NO}, {14, 58, {{8, 8, 1}, {28, 4, B}, {32, 8, 63}, {56, 2, 3}}, NO},
+        {15, 22, {{2, 2, 16}, {4, 4, B}, {10, 4, B}, {14, 2, 62}, {20, 2, 3}}, YES}, {15, 22, {{2, 2, 17}, {4, 4, B}, {10, 4, B}, {20, 2, 3}}, NO}, {15, 22, {{2, 2, 1}, {10, 4, B}, {14, 2, 63}}, NO},
+        {18, 26, {{4, 4, B}, {16, 8, 48}, {24, 2, 3}}, YES}, {18, 26, {{4, 4, B}, {16, 8, 49}, {24, 2, 3}}, NO}, {18, 26, {{4, 4, B}, {24, 2, 33}}, NO},
+        {19, 38, {{4, 4, B}, {8, 4, B}, {28, 8, 48}, {36, 2, 3}}, YES}, {19, 38, {{4, 4, B}, {8, 4, B}, {28, 8, 49}, {36, 2, 3}}, NO}, {19, 38, {{4, 4, B}, {8, 4, B}, {20, 8, 63}, {36, 2, 3}}, NO},
+        /* Threads in a tile and in a threadgroup */
+        {155, 24, {{0, 8, 32}, {8, 8, 32}, {16, 8, 1}}, YES}, {155, 24, {{0, 8, 33}, {8, 8, 1}, {16, 8, 1}}, NO}, {155, 24, {{8, 8, 1}, {16, 8, 1}}, NO}, {155, 24, {{0, 8, 1}, {8, 8, ~0ull}, {16, 8, 1}}, NO},
+        {155, 24, {{0, 8, 1}, {8, 8, 1}, {16, 8, 2}}, NO}, {162, 72, {{0, 8, 16}, {8, 8, 16}, {16, 8, 1}}, YES}, {162, 72, {{0, 8, 16}, {8, 8, 0}, {16, 8, 1}}, NO},
+        {200, 48, {{0, 8, 1}, {24, 8, 32}, {32, 8, 32}, {40, 8, 1}}, YES}, {200, 48, {{0, 8, 1}, {24, 8, 33}, {32, 8, 32}, {40, 8, 1}}, NO}, {200, 48, {{0, 8, 1}, {32, 8, 1}, {40, 8, 1}}, NO},
+        {202, 48, {{0, 8, 1}, {24, 8, 1024}, {32, 8, 1}, {40, 8, 1}}, YES}, {202, 48, {{0, 8, 1}, {24, 8, 1ull << 32}, {32, 8, 1ull << 32}, {40, 8, 1}}, NO}};
+    put_object(r, BUFFER, [r->device newBufferWithLength:64 options:MTLResourceStorageModeShared]);
+    for (uint32_t i = 0; i < sizeof draws / sizeof *draws; i++) {
+        uint8_t *p = tail(draws[i].size);
+        for (uint32_t k = 0; k < 7; k++) memcpy(p + draws[i].f[k].at, &draws[i].f[k].v, draws[i].f[k].bytes);
+        NotedCalls *e = noted(draws[i].tag);
+        r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = YES;
+        call_on(r, e, draws[i].tag, (Rec){p, draws[i].size});
+        CHECK(e->count == draws[i].ok, "draw %u, call %u: %u made", i, draws[i].tag, e->count);
+    }
+    /* Factors: 8 bytes for the least patch */
+    static const struct { uint64_t off; BOOL ok; } factors[] = {{0, YES}, {56, YES}, {57, NO}, {~0ull - 3, NO}};
+    for (uint32_t i = 0; i < 4; i++) {
+        uint8_t *p = tail(20);
+        w32(p, BUFFER), w64(p + 4, factors[i].off);
+        NotedCalls *e = noted(122);
+        call_on(r, e, 122, (Rec){p, 20});
+        CHECK(r->tess_factors == factors[i].ok && e->count == factors[i].ok, "factors at %llu", factors[i].off);
+    }
+    r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
+    [r->tasks removeAllObjects];
+    puts("draws: ok");
+}
+
+/* Real pipelines, from records as the guest's driver sends them: which draws each lets through */
+static void test_pipelines(HvReplay *r) {
+    static const uint32_t refs[FUZZ_FUNCTIONS] = {1, 2, 3, 4, 5}, tags[4] = {0xe, 0xb, 0xe, 0x33};
+    enum { FIRST = 10, FACTORS = 20 };
+    static FuzzPipelines made;
+    if (fuzz_pipelines_make(&made, refs)) { puts("pipelines: skipped, this Metal does not serialize them"); return; }
+    uint8_t *p = at_page(P_RECORDS);
+    for (uint32_t i = 0; i < FUZZ_FUNCTIONS; i++, p += 0x200) {
+        memcpy(at_page(P_DATA + i), made.library[i], made.library_len[i]);
+        w64(p, (uint64_t)(P_DATA + i) * PAGE), w32(p + 8, made.library_len[i]), w32(p + 12, 0xf), w32(p + 16, 20);
+        list_entry(refs[i], OBJ_FUNCTION, 20, (uint64_t)(p - mem));
+    }
+    for (uint32_t i = 0; i < 4; i++, p += 0x200) {
+        uint32_t n = made.descriptor_len[i];
+        w32(p, tags[i]), w32(p + 4, 16 + n), w32(p + 8, 0), w32(p + 12, n), memcpy(p + 16, made.descriptor[i], n);
+        list_entry(FIRST + i, 7, 16 + n, (uint64_t)(p - mem));
+    }
+    put_object(r, FACTORS, [r->device newBufferWithLength:64 options:MTLResourceStorageModeShared]);
+    static const char *const names[] = {"render", "compute", "patch", "tile"};
+    static const uint32_t kinds[] = {KIND_RENDER, KIND_COMPUTE, KIND_PATCHES, KIND_TILE};
+    BOOL have[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        HvObject *o = made.descriptor_len[i] ? [r object:FIRST + i task:TASK] : nil;
+        have[i] = o && o->object;
+        if (!have[i]) printf("pipelines: no %s one on this device\n", names[i]);
+        else CHECK(kind_of(o) == kinds[i], "the %s pipeline is of kind %x", names[i], kind_of(o));
+    }
+    /* Pipelines set in turn, with factors or not, then a draw of primitives, one of patches and a tile dispatch */
+    static const struct { int first, then; BOOL factors, primitives, patches; } turns[] = {
+        {0, -1, YES, YES, NO}, {2, -1, YES, NO, YES}, {2, -1, NO, NO, NO}, {3, -1, YES, NO, NO}, {0, 3, YES, NO, NO}, {2, 3, YES, NO, NO}, {0, 2, YES, NO, YES}, {2, 0, YES, YES, NO}, {3, 0, NO, YES, NO}};
+    for (uint32_t i = 0; i < sizeof turns / sizeof *turns; i++) {
+        if (!have[turns[i].first] || (turns[i].then >= 0 && !have[turns[i].then])) continue;
+        r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
+        NotedCalls *e = noted(0);
+        uint8_t *q = tail(4);
+        w32(q, FIRST + (uint32_t)turns[i].first), call_on(r, e, 116, (Rec){q, 4});
+        if (turns[i].then >= 0) w32(q, FIRST + (uint32_t)turns[i].then), call_on(r, e, 116, (Rec){q, 4});
+        q = tail(20), w32(q, FACTORS);
+        if (turns[i].factors) call_on(r, e, 122, (Rec){q, 20});
+        e->count = 0, call_on(r, e, 1, (Rec){tail(8), 8});
+        CHECK(e->count == turns[i].primitives, "turn %u: %u draws of primitives", i, e->count);
+        q = tail(16), w16(q + 2, 1), w16(q + 10, 1), w16(q + 14, 3);
+        e->count = 0, call_on(r, e, 13, (Rec){q, 16});
+        CHECK(e->count == turns[i].patches, "turn %u: %u draws of patches", i, e->count);
+        q = tail(24), w64(q, 16), w64(q + 8, 16), w64(q + 16, 1);
+        e->count = 0, call_on(r, e, 155, (Rec){q, 24});
+        CHECK(e->count == (turns[i].first == 3 || turns[i].then == 3), "turn %u: %u tile dispatches", i, e->count);
+    }
+    /* A library whose lists are not whole makes no function: each of the first ones' sizes and places */
+    p = at_page(P_RECORDS);
+    static const uint8_t places[] = {0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x58, 0x5c};
+    for (uint32_t i = 0; i < sizeof places; i++) {
+        uint8_t *lib = at_page(P_DATA);
+        memcpy(lib, made.library[0], made.library_len[0]);
+        CHECK([r makeFunction:(uint64_t)(p - mem) task:TASK], "no function from a whole library");
+        w32(lib + places[i], 0x00ffffff);
+        CHECK(![r makeFunction:(uint64_t)(p - mem) task:TASK], "a function from a library with a wrong %#x", places[i]);
+    }
+    r->pipeline_set = r->patches_set = r->tile_set = r->tess_factors = NO;
+    [r->tasks removeAllObjects];
+    puts("pipelines: ok");
+}
+
+/* ---- encoders ---- */
+
+@interface NotedQueue : NSObject { /* a queue and its one command buffer */
+@public
+    NotedCalls *compute, *blit;
+    void (^handler)(id);
+}
+@end
+@implementation NotedQueue
+- (id)commandBuffer { return self; }
+- (id)computeCommandEncoder { return compute = noted(200); }
+- (id)blitCommandEncoder { return blit = noted(300); }
+- (void)addCompletedHandler:(void (^)(id))block { handler = block; }
+- (id)error { return nil; }
+- (void)commit { handler(self); }
+@end
+
+/* A buffer of calls that says it goes on with the last one's encoder, but is for one of another type, gets its own */
+static void test_continued(HvReplay *r) {
+    enum { BUFFER = 30 };
+    put_object(r, BUFFER, [r->device newBufferWithLength:64 options:MTLResourceStorageModeShared]);
+    uint8_t *p = at_page(P_RECORDS), *q = p + 64;
+    memset(p, 0, 256);
+    w32(p + 4, 1 | 1 << 16);                              /* compute, more to come; no calls */
+    w32(q, 32), w32(q + 4, 2 | 1 << 8);                   /* blit, continued: a fill */
+    w32(q + 8, 306), w32(q + 12, 32), w32(q + 16, BUFFER), w64(q + 28, 64);
+    uint32_t a[11] = {TASK, 0, 2};
+    uint64_t parts[4] = {(uint64_t)(p - mem), 8, (uint64_t)(q - mem), 40};
+    memcpy(a + 3, parts, sizeof parts);
+    NotedQueue *queue = [NotedQueue new];
+    id real = r->queue, last = r->last_cb;
+    r->queue = (id)queue;
+    CHECK([r exec:a length:sizeof a channel:0 stamp:0], "not committed");
+    r->queue = real, r->last_cb = last;
+    CHECK(queue->compute && queue->compute->count == 1, "the compute encoder was not only ended");
+    CHECK(queue->blit && queue->blit->count == 2, "no fill in an encoder of its own");
+    [r->tasks removeAllObjects];
+    puts("continued encoders: ok");
 }
 
 /* The last place of each table, and past it */
@@ -1054,6 +1228,17 @@ static void test_queued(HvReplay *r) {
     CHECK(one >= 4096 && two > one, "%llu bytes, then %llu", one, two);
     dispatch_sync(r->worker, ^{});
     CHECK(!hv_pvg_metal_queued(m), "%llu bytes when all is done", hv_pvg_metal_queued(m));
+    /* A command still queued when the device goes is not carried out */
+    for (int stopping = 0; stopping < 2; stopping++) {
+        CHECK(cmd = calloc(1, 64), "no memory");
+        cmd[0] = 1, cmd[1] = 64;
+        commands_run = 0;
+        atomic_store(&r->stopping, stopping);
+        hv_pvg_metal_submit(m, r->lite, 0, cmd, 64);
+        dispatch_sync(r->worker, ^{});
+        CHECK(commands_run == (stopping ? 0u : 1u) && !hv_pvg_metal_queued(m), "%u commands run", commands_run);
+    }
+    atomic_store(&r->stopping, 0);
     puts("queued bytes: ok");
 }
 
@@ -1072,7 +1257,7 @@ int main(void) {
         HvReplay *r = (__bridge HvReplay *)m;
         shares_pages = [r->device newBufferWithBytesNoCopy:mem length:PAGE options:MTLResourceStorageModeShared deallocator:nil] != nil;
         void (*const tests[])(HvReplay *) = {test_short_records, test_short_pass, test_serialized, test_texture_record, test_object_lengths, test_info_offsets,
-                                             test_info_mapping, test_paging, test_copies, test_surface_sizes, test_texture_sides, test_display_textures, test_kinds, test_places, test_passes, test_descriptions,
+                                             test_info_mapping, test_paging, test_copies, test_surface_sizes, test_texture_sides, test_display_textures, test_kinds, test_draws, test_pipelines, test_continued, test_places, test_passes, test_descriptions,
                                              test_links, test_failures, test_frames, test_short_gamma, test_queued};
         for (uint32_t i = 0; i < sizeof tests / sizeof *tests; i++) @autoreleasepool { tests[i](r); }
     }

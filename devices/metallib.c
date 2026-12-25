@@ -604,3 +604,88 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
 int hv_metallib_relabel(uint8_t *buf, size_t len, int stage, const char **why) {
     return hv_metallib_relabel_for(buf, len, stage, &hv_metallib_ios17, why);
 }
+
+/* ---- whether Metal can read it ---- */
+
+/* The bytes of a name and its NUL at p, at most n; 0 if there is no NUL. */
+static size_t name_bytes(const uint8_t *p, size_t n) {
+    const uint8_t *nul = memchr(p, 0, n);
+    return nul ? (size_t)(nul - p) + 1 : 0;
+}
+
+/* A counted list of names, each with extra bytes after it (VATT, CNST). */
+static int names_fit(const uint8_t *d, size_t n, size_t extra, uint16_t *count) {
+    if (n < 2) return 0;
+    *count = rd16(d);
+    size_t at = 2;
+    for (uint32_t i = *count; i; i--) {
+        size_t name = name_bytes(d + at, n - at);
+        if (!name || n - at - name < extra) return 0;
+        at += name + extra;
+    }
+    return 1;
+}
+
+/* One function's metadata: tags up to ENDT, all within its section. Takes its size off *left. */
+static int metadata_ok(const uint8_t *p, uint64_t size, uint64_t off, uint64_t *left) {
+    if (size < 8 || off > size - 8) return 0;
+    const uint8_t *end = p + size, *tg = p + off + 4;
+    int attributes = -1; /* the VATT just read: VATY follows, with as many types */
+    while (end - tg >= 4 && memcmp(tg, "ENDT", 4) != 0) {
+        if (end - tg < 6) return 0;
+        uint16_t n = rd16(tg + 4), count;
+        const uint8_t *d = tg + 6;
+        if (n > end - d || n + 6u > *left) return 0;
+        *left -= n + 6u;
+        int types = !memcmp(tg, "VATY", 4);
+        if (types != (attributes >= 0)) return 0;
+        if (types) {
+            if (n < 2 || rd16(d) != attributes || n - 2 < attributes) return 0;
+            attributes = -1;
+        } else if (!memcmp(tg, "VATT", 4)) {
+            if (!names_fit(d, n, 2, &count)) return 0;
+            attributes = count;
+        } else if (!memcmp(tg, "CNST", 4) && !names_fit(d, n, 4, &count)) {
+            return 0;
+        }
+        tg = d + n;
+    }
+    return end - tg >= 4 && attributes < 0;
+}
+
+int hv_metallib_ok(const uint8_t *buf, size_t len) {
+    if (len < 88 || memcmp(buf, "MTLB", 4) != 0) return 0;
+    uint64_t part[4][2]; /* the function list, the public and the private metadata, the bitcode */
+    for (int i = 0; i < 4; i++) {
+        part[i][0] = rd64(buf + 24 + i * 16), part[i][1] = rd64(buf + 32 + i * 16);
+        if (part[i][0] > len || part[i][1] > len - part[i][0]) return 0;
+    }
+    if (len - part[0][0] < 4 || part[0][1] > len - part[0][0] - 4) return 0;
+    uint64_t left = len; /* of metadata to read: each function has its own, or the same small one */
+    const uint8_t *f = buf + part[0][0] + 4, *end = f + part[0][1]; /* the size counts the entries after the count */
+    for (uint32_t count = rd32(f - 4); count; count--) {
+        if (end - f < 4) return 0;
+        uint32_t size = rd32(f);
+        if (size < 8 || size > (size_t)(end - f)) return 0;
+        const uint8_t *tg = f + 4, *fend = f + size, *name = NULL, *type = NULL, *offsets = NULL, *code = NULL;
+        while (fend - tg >= 6 && memcmp(tg, "ENDT", 4) != 0) {
+            uint16_t n = rd16(tg + 4);
+            const uint8_t *d = tg + 6;
+            if (n > fend - d) return 0;
+            if (!memcmp(tg, "NAME", 4) && name_bytes(d, n)) name = d;
+            else if (!memcmp(tg, "TYPE", 4) && n == 1) type = d;
+            else if (!memcmp(tg, "OFFT", 4) && n == 24) offsets = d;
+            else if (!memcmp(tg, "MDSZ", 4) && n == 8) code = d;
+            tg = d + n;
+        }
+        if (fend - tg < 4 || memcmp(tg, "ENDT", 4) != 0 || !name || !type || !offsets || !code) return 0;
+        /* vertex, fragment, kernel, visible, extern (not among functionNames), intersection, mesh, object */
+        if (*type > 8 || *type == 3) return 0;
+        uint64_t code_at = rd64(offsets + 16);
+        if (code_at > part[3][1] || rd64(code) > part[3][1] - code_at) return 0;
+        for (int i = 1; i < 3; i++)
+            if (!metadata_ok(buf + part[i][0], part[i][1], rd64(offsets + (i - 1) * 8), &left)) return 0;
+        f += size;
+    }
+    return 1;
+}

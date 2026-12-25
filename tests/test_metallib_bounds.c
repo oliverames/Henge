@@ -304,6 +304,82 @@ static void test_empty_elements(void) {
     check_unreadable("2^40 elements");
 }
 
+/* ---- libraries Metal can read ---- */
+
+/* A library of two functions, the first with attributes and constants, as Metal's compiler writes one:
+   {count}, {size, NAME, TYPE, HASH, MDSZ, OFFT, ENDT} twice, public metadata {size, VATT, VATY, CNST, ENDT} and {size, ENDT},
+   private metadata {size, ENDT}, 16 bytes of code. */
+enum { EACH = 4 + 8 + 7 + 38 + 14 + 30 + 4, PUBLIC = LIST + 4 + 2 * EACH, VATT = PUBLIC + 4, VATY = VATT + 6 + 6, CNST = VATY + 6 + 3,
+       EMPTY = CNST + 6 + 8 + 4, PRIVATE = EMPTY + 8, CODES = PRIVATE + 8, SIZE = CODES + 16,
+       NAME_AT = LIST + 4 + 4, TYPE_AT = NAME_AT + 8, SIZE_AT = TYPE_AT + 7 + 38, OFFSETS_AT = SIZE_AT + 14 };
+static void listed(uint8_t *lib) {
+    header(lib, SIZE, LIST, 2 * EACH, CODES, 16);
+    le(lib + 40, PUBLIC, 8), le(lib + 48, PRIVATE - PUBLIC, 8), le(lib + 56, PRIVATE, 8), le(lib + 64, 8, 8);
+    le(lib + LIST, 2, 4);
+    for (unsigned k = 0; k < 2; k++) {
+        uint8_t *p = lib + LIST + 4 + k * EACH;
+        le(p, EACH, 4), p += 4;
+        p = tag(p, "NAME", 2), memcpy(p, k ? "g" : "f", 2), p += 2;
+        p = tag(p, "TYPE", 1), *p++ = (uint8_t)k;
+        p = tag(p, "HASH", 32), memset(p, 0, 32), p += 32;
+        p = tag(p, "MDSZ", 8), le(p, 16, 8), p += 8;
+        p = tag(p, "OFFT", 24), le(p, k ? EMPTY - PUBLIC : 0, 8), le(p + 8, 0, 8), le(p + 16, 0, 8), p += 24;
+        memcpy(p, "ENDT", 4);
+    }
+    le(lib + PUBLIC, EMPTY - PUBLIC, 4);
+    memcpy(tag(lib + VATT, "VATT", 6), "\1\0p\0\0\200", 6);
+    memcpy(tag(lib + VATY, "VATY", 3), "\1\0\6", 3);
+    memcpy(tag(lib + CNST, "CNST", 8), "\1\0K\0\0\0\35\1", 8), memcpy(lib + CNST + 14, "ENDT", 4);
+    le(lib + EMPTY, 8, 4), memcpy(lib + EMPTY + 4, "ENDT", 4);
+    le(lib + PRIVATE, 8, 4), memcpy(lib + PRIVATE + 4, "ENDT", 4);
+    memset(lib + CODES, 0, 16);
+}
+static void test_lists(void) {
+    printf("lists of functions and their metadata\n");
+    fflush(stdout);
+    uint8_t *lib = guarded(SIZE);
+    listed(lib);
+    CHECK(hv_metallib_ok(lib, SIZE));
+    for (size_t len = 0; len < SIZE; len++) {
+        uint8_t *cut = guarded(len);
+        memcpy(cut, lib, len);
+        CHECK(!hv_metallib_ok(cut, len));
+    }
+    static const struct { unsigned at, bytes; uint64_t v; int ok; } changes[] = {
+        {LIST, 4, 1, 1}, {LIST, 4, 3, 0}, {LIST, 4, 0xffffffff, 0},           /* functions */
+        {24, 8, SIZE - 3, 0}, {24, 8, ~0ull, 0}, {32, 8, ~0ull - LIST, 0}, {40, 8, ~0ull - 8, 0}, {48, 8, 7, 0}, {64, 8, 7, 0}, {80, 8, 15, 0},
+        {LIST + 4, 4, 7, 0}, {LIST + 4, 4, EACH - 1, 0}, {LIST + 4, 4, 0xffffffff, 0},
+        {NAME_AT, 4, 0, 0}, {NAME_AT + 4, 2, 1, 0}, {NAME_AT + 7, 1, 'f', 0}, {NAME_AT + 4, 2, 0xffff, 0},
+        {TYPE_AT, 4, 0, 0}, {TYPE_AT + 6, 1, 2, 1}, {TYPE_AT + 6, 1, 3, 0}, {TYPE_AT + 6, 1, 5, 1}, {TYPE_AT + 6, 1, 8, 1}, {TYPE_AT + 6, 1, 9, 0}, {TYPE_AT + 6, 1, 255, 0},
+        {SIZE_AT + 6, 8, 17, 0}, {SIZE_AT + 6, 8, ~0ull, 0}, {OFFSETS_AT, 4, 0, 0},
+        {OFFSETS_AT + 6, 8, PRIVATE - PUBLIC - 7, 0}, {OFFSETS_AT + 6, 8, ~0ull - 3, 0}, {OFFSETS_AT + 14, 8, 1, 0}, {OFFSETS_AT + 22, 8, 1, 0}, {OFFSETS_AT + 22, 8, ~0ull, 0},
+        {VATT, 4, 0, 0}, {VATT + 4, 2, 0xffff, 0}, {VATT + 6, 2, 2, 0}, {VATT + 6, 2, 0, 0}, {VATT + 9, 1, 'q', 0},
+        {VATY, 4, 0, 0}, {VATY + 6, 2, 2, 0}, {VATY + 6, 2, 0, 0}, {CNST + 6, 2, 2, 0}, {CNST + 6, 2, 0xffff, 0}, {CNST, 4, 0, 1}, /* a tag not known here */
+        {EMPTY + 4, 4, 0, 0}, {PRIVATE + 4, 4, 0, 0}};
+    for (unsigned i = 0; i < sizeof changes / sizeof *changes; i++) {
+        listed(lib);
+        le(lib + changes[i].at, changes[i].v, changes[i].bytes);
+        int ok = hv_metallib_ok(lib, SIZE);
+        if (ok != changes[i].ok) printf("  %llu at %u\n", (unsigned long long)changes[i].v, changes[i].at);
+        CHECK(ok == changes[i].ok);
+    }
+    /* Functions that all name the same large metadata: not read once for each */
+    enum { MANY = 100000, LARGE = 4 << 20 };
+    size_t info = LIST + 4 + (size_t)MANY * EACH, len = info + LARGE + 8;
+    uint8_t *big = guarded(len);
+    header(big, len, LIST, (uint64_t)MANY * EACH, len, 0);
+    le(big + 40, info, 8), le(big + 48, LARGE, 8), le(big + 56, info + LARGE, 8), le(big + 64, 8, 8), le(big + LIST, MANY, 4);
+    listed(lib);
+    le(lib + SIZE_AT + 6, 0, 8);
+    for (size_t k = 0; k < MANY; k++) memcpy(big + LIST + 4 + k * EACH, lib + LIST + 4, EACH);
+    size_t at = info + 4;
+    for (; at + 10 <= info + LARGE; at += 6) tag(big + at, "NONE", 0);
+    memcpy(big + at, "ENDT", 4), le(big + info + LARGE, 8, 4), memcpy(big + info + LARGE + 4, "ENDT", 4);
+    CHECK(!hv_metallib_ok(big, len));
+    le(big + LIST, 1, 4);
+    CHECK(hv_metallib_ok(big, len));
+}
+
 int main(void) {
     alarm(60); /* a read that does not end fails the test */
     test_whole();
@@ -314,6 +390,7 @@ int main(void) {
     test_version_nodes();
     test_nested_blockinfo();
     test_empty_elements();
+    test_lists();
     if (failures) { fprintf(stderr, "%d checks failed\n", failures); return 1; }
     printf("metallib bounds: ok\n");
     return 0;

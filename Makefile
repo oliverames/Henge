@@ -113,8 +113,8 @@ $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
 # pvg_metal.m is part of this test, over a stand-in for the device below it.
-$(B)/test_graphics_bounds: tests/test_graphics_bounds.m devices/pvg_metal.m $(B)/metallib.o devices/*.h core/*.h host/*.h | $(B)
-	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations tests/test_graphics_bounds.m $(B)/metallib.o $(METAL_LIBS) -o $@
+$(B)/test_graphics_bounds: tests/test_graphics_bounds.m tests/fuzz_pipelines.m tests/fuzz_pipelines.h devices/pvg_metal.m $(B)/metallib.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations tests/test_graphics_bounds.m tests/fuzz_pipelines.m $(B)/metallib.o $(METAL_LIBS) -o $@
 
 # pvg_lite.c is part of this test, over a stand-in for its Metal side.
 $(B)/test_graphics_rings: tests/test_graphics_rings.c devices/pvg_lite.c $(ENGINE) $(B)/gicv3.o devices/*.h core/*.h host/*.h | $(B)
@@ -369,3 +369,45 @@ $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_iden
 test-identity: $(B)/test_device_identity
 	$(B)/test_device_identity
 .PHONY: test-identity
+
+# ---- Random guest input to every device, with sanitizers (tests/fuzz_devices.c) ----
+# RANDOM_SEED: the first seed; RANDOM_SEEDS: how many (0: until the time is up); RANDOM_OPS: operations each; RANDOM_SECS.
+RANDOM_SEED ?= 1
+RANDOM_SEEDS ?= 0
+RANDOM_OPS ?= 2000
+RANDOM_SECS ?= 60
+AB = $(B)/asan
+# Not alignment: guest addresses need not be aligned, arm64 takes them as they are, and the devices rely on it.
+SANITIZE = -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1
+ASAN_OBJ = $(patsubst $(B)/%,$(AB)/%,$(ENGINE) $(DEV))
+
+# As plain objects: the sanitizers' run-time uses SIMD registers, which are the guest's while this code runs.
+$(AB)/mmu.o $(AB)/window.o: $(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
+$(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/%.o: host/%.S | $(AB)
+	$(CC) -c $< -o $@
+# Guest RAM and the ROM come from the test, which puts inaccessible pages around them.
+$(AB)/vmapple.o: devices/vmapple.c devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -Dmmap=fuzz_mmap -Dmunmap=fuzz_munmap -c $< -o $@
+$(AB)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
+$(AB)/fuzz_devices.o: tests/fuzz_devices.c tests/fuzz_pipelines.h devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -Wno-multichar -c $< -o $@
+$(AB)/fuzz_pipelines.o: tests/fuzz_pipelines.m tests/fuzz_pipelines.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -fobjc-arc -c $< -o $@
+FUZZ_OBJ = $(AB)/fuzz_devices.o $(AB)/fuzz_pipelines.o
+$(ASAN_OBJ) $(FUZZ_OBJ): $(DEFS_STAMP)
+$(AB)/fuzz_devices: $(FUZZ_OBJ) $(ASAN_OBJ)
+	$(CC) $(SANITIZE) $^ $(METAL_LIBS) -o $@
+$(AB):
+	mkdir -p $(AB)
+
+test-devices-random: $(AB)/fuzz_devices
+	$(AB)/fuzz_devices $(RANDOM_SEED) $(RANDOM_SEEDS) $(RANDOM_OPS) $(RANDOM_SECS)
+.PHONY: test-devices-random

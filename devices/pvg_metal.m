@@ -145,8 +145,15 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 /* What a call can take. The guest says which object it means by a number alone, and the GPU driver reads whatever it is
    given as the class it expects. */
 enum { KIND_BUFFER = 1, KIND_TEXTURE = 2, KIND_HEAP = 4, KIND_SAMPLER = 8, KIND_RENDER = 16, KIND_TILE = 32, KIND_COMPUTE = 64, KIND_DEPTH = 128, KIND_FENCE = 256,
-       KIND_OTHER = 512 };
-static const char tile_key; /* on a tile pipeline's state: Metal has one protocol for those and render pipelines */
+       KIND_PATCHES = 512, KIND_OTHER = 1024, ANY_RENDER = KIND_RENDER | KIND_PATCHES | KIND_TILE };
+/* On the state of a tile pipeline and of one that draws patches, its kind: Metal has one protocol for those and the render
+   pipelines that draw primitives. */
+static const char kind_key;
+
+static uint32_t kind_of_pipeline(id<MTLRenderPipelineState> state) {
+    NSNumber *kind = objc_getAssociatedObject(state, &kind_key);
+    return kind ? kind.unsignedIntValue : KIND_RENDER;
+}
 
 static uint32_t kind_of(HvObject *o) {
     if (o->kind || !o->object) return o->kind;
@@ -155,7 +162,7 @@ static uint32_t kind_of(HvObject *o) {
                    : [x conformsToProtocol:@protocol(MTLTexture)] ? KIND_TEXTURE
                    : [x conformsToProtocol:@protocol(MTLHeap)] ? KIND_HEAP
                    : [x conformsToProtocol:@protocol(MTLSamplerState)] ? KIND_SAMPLER
-                   : [x conformsToProtocol:@protocol(MTLRenderPipelineState)] ? (objc_getAssociatedObject(x, &tile_key) ? KIND_TILE : KIND_RENDER)
+                   : [x conformsToProtocol:@protocol(MTLRenderPipelineState)] ? kind_of_pipeline(x)
                    : [x conformsToProtocol:@protocol(MTLComputePipelineState)] ? KIND_COMPUTE
                    : [x conformsToProtocol:@protocol(MTLDepthStencilState)] ? KIND_DEPTH
                    : [x conformsToProtocol:@protocol(MTLFence)] ? KIND_FENCE : KIND_OTHER;
@@ -207,10 +214,11 @@ static HvFrame *new_frame(uint32_t w, uint32_t h) {
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
     double encode_time, gpu_wait_time;
-    BOOL pipeline_set; /* in the open encoder */
-    BOOL tile_set; /* so is a tile pipeline */
+    BOOL pipeline_set; /* in the open encoder: one that draws primitives, or a compute one */
+    BOOL patches_set; /* one that draws patches */
+    BOOL tile_set; /* a tile pipeline */
     uint32_t making_depth; /* objects being made now, each for the one before */
-    BOOL tess_factors; /* so is a tessellation factor buffer */
+    BOOL tess_factors; /* a tessellation factor buffer is set too */
     uint32_t pre_raster_samples, pre_imageblock, pre_threadgroup, pre_tile_w, pre_tile_h; /* for the next pass */
     BOOL tracing; /* HV_PVG_TRACE_FILE exists: say what each exec draws */
     /* The newest frame, for hv_pvg_metal_frame, and the same without the pointer on it. Both replaced under screen_lock,
@@ -707,6 +715,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     }
     NSMutableData *lib = [NSMutableData dataWithLength:h.len];
     if (hv_pvg_lite_task_read(lite, task, h.off, lib.mutableBytes, h.len)) return nil;
+    if (!hv_metallib_ok(lib.bytes, lib.length)) {
+        [self complain:@"library: its lists are not whole"];
+        return nil;
+    }
     /* iOS 17 refuses macOS's libraries as they are (a macOS 15 build, AIR 2.7): relabelled as iOS 17 ones
        (devices/metallib.c), header and the bitcode's target, it loads them. Stage 1 (the header alone) is not
        tried after the library as sent: iOS 17 loads such a library, but every pipeline made from it then fails
@@ -999,7 +1011,9 @@ static unsigned long long archive_cap(void) {
         NSError *err = nil;
         id state = [self pipelineState:tag descriptor:descriptor error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
-        else if (tag == 0x33) objc_setAssociatedObject(state, &tile_key, @YES, OBJC_ASSOCIATION_RETAIN);
+        else if (tag == 0x33) objc_setAssociatedObject(state, &kind_key, @(KIND_TILE), OBJC_ASSOCIATION_RETAIN);
+        else if ([(MTLRenderPipelineDescriptor *)descriptor vertexFunction].patchType != MTLPatchTypeNone)
+            objc_setAssociatedObject(state, &kind_key, @(KIND_PATCHES), OBJC_ASSOCIATION_RETAIN);
         if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
             MTLRenderPipelineDescriptor *rp = descriptor;
             for (int i = 0; i < 4; i++) {
@@ -1374,6 +1388,8 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
     if (!row || off > s->alloc || s->plane_h[i] > (s->alloc - off) / row) return 0;
     return row * s->plane_h[i];
 }
+/* And where it starts; NULL for 0 bytes. */
+static uint8_t *plane_at(HvObject *s, uint32_t i) { return plane_bytes(s, i) ? s->mapped + s->first + s->plane_from[i] : NULL; }
 
 /* Guest pixels into its IOSurface, when they changed. */
 static void sync_iosurface(HvObject *s) {
@@ -1385,7 +1401,7 @@ static void sync_iosurface(HvObject *s) {
     uint64_t *have = s->shared_hashes ? (uint64_t *)s->shared_hashes.mutableBytes : s->plane_hash;
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
-            hashes[i] = hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
+            hashes[i] = hash_bytes(plane_at(s, i), plane_bytes(s, i));
             if (hashes[i] != have[i]) changed |= 1u << i;
         }
         if (!changed) return;
@@ -1465,7 +1481,7 @@ static void sync_iosurface_to_guest(HvObject *s) {
             size_t bytes = MIN((size_t)dst_row, src_row);
             for (size_t y = 0; y < rows; y++)
                 memcpy(to + dst_off + y * dst_row, src + y * src_row, bytes);
-            have[i] = hash_bytes(to + dst_off, plane_bytes(s, i));
+            have[i] = hash_bytes(plane_at(s, i), plane_bytes(s, i));
         }
     } else {
         const uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
@@ -2168,10 +2184,31 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
     return primitive <= MTLPrimitiveTypeTriangleStrip && index <= MTLIndexTypeUInt32;
 }
 
+/* n indices from off on, within their buffer. */
+static BOOL indices_fit(id<MTLBuffer> b, uint64_t off, uint64_t n, uint32_t type) {
+    uint64_t length = b.length;
+    return off <= length && n <= (length - off) >> (type == MTLIndexTypeUInt32 ? 2 : 1);
+}
+/* A draw of patches: at most 32 control points each, and of the patches' numbers, if they are in a buffer, those drawn. */
+static BOOL patches_ok(uint32_t points, id<MTLBuffer> numbers, uint64_t off, uint64_t start, uint64_t count) {
+    if (points > 32) return NO;
+    if (!numbers) return YES;
+    uint64_t length = numbers.length;
+    return off <= length && in_range(start, count, (length - off) / 4);
+}
+/* The largest tile is 32x32 (passOK). */
+static BOOL tile_threads_ok(MTLSize s) { return s.width - 1 < 32 && s.height - 1 < 32 && s.depth == 1; }
+/* Threads in a threadgroup: some, and no more than the largest of any Apple GPU. Fewer than that can be too many for a pipeline,
+   which is for the GPU to say. */
+static BOOL group_ok(MTLSize s) {
+    return s.width - 1 < 1024 && s.height - 1 < 1024 && s.depth - 1 < 1024 && s.width * s.height * s.depth <= 1024;
+}
+
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     if (![self complete:tag rec:r]) return;
-    BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162;
-    if (draw && !(tag == 155 || tag == 162 ? tile_set : pipeline_set)) return;
+    BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162, patches = (tag >= 12 && tag <= 15) || tag == 18 || tag == 19;
+    /* Metal's driver reads what the kind of draw needs from the pipeline, and patches' factors, without a look at whether they are there. */
+    if (draw && !(tag == 155 || tag == 162 ? tile_set : patches ? patches_set && tess_factors : pipeline_set)) return;
     if (draw && !draw_ok(tag, r)) { [self complain:@"draw of an unknown primitive or index type skipped"]; return; }
     if (tracing && draw) fprintf(stderr, "trace:  draw tag %u\n", tag);
     switch (tag) {
@@ -2192,11 +2229,12 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         if (r.size >= 4 + U32(0) * 4ull) [self useHeaps:(const uint32_t *)(r.p + 4) count:U32(0) task:task encoder:e stages:-1];
         break;
     case 116: { /* Metal crashes on a missing pipeline, and on drawing without one */
-        id state = [self get:U32(0) kind:KIND_RENDER | KIND_TILE task:task];
+        id state = [self get:U32(0) kind:ANY_RENDER task:task];
         if (state) [e setRenderPipelineState:state];
-        if (!state) pipeline_set = tile_set = NO;
-        else if (objc_getAssociatedObject(state, &tile_key)) tile_set = YES;
-        else pipeline_set = YES;
+        uint32_t kind = state ? kind_of_pipeline(state) : 0;
+        pipeline_set = kind == KIND_RENDER, patches_set = kind == KIND_PATCHES; /* a tile pipeline takes their place */
+        if (!state) tile_set = NO;
+        else if (kind == KIND_TILE) tile_set = YES;
         if (tracing) fprintf(stderr, "trace:  pipeline %u %s\n", U32(0), [objc_getAssociatedObject(state, "hvname") UTF8String]);
         break;
     }
@@ -2275,8 +2313,9 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
     }
     case 122: { /* {ref, offset, stride} */
         id<MTLBuffer> b = [self get:U32(0) kind:KIND_BUFFER task:task];
-        [e setTessellationFactorBuffer:b offset:(NSUInteger)U64(4) instanceStride:(NSUInteger)U64(12)];
-        tess_factors = b != nil;
+        tess_factors = b && in_range(U64(4), 8, b.length); /* one triangle's: the least a patch has */
+        if (!b || tess_factors) [e setTessellationFactorBuffer:b offset:(NSUInteger)U64(4) instanceStride:(NSUInteger)U64(12)];
+        else [self complain:@"tessellation factors outside a buffer"];
         break;
     }
     case 123: {
@@ -2391,47 +2430,51 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         break;
     }
     case 13: { /* {start 16, count 16, index ref, offset 16, instances 16, base instance 16, control points 16} */
-        if (!tess_factors) break; /* Metal crashes without a factor buffer */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
+        if (!patches_ok(U16(14), b, U16(8), U16(0), U16(2))) goto outside;
         [e drawPatches:U16(14) patchStart:U16(0) patchCount:U16(2) patchIndexBuffer:b patchIndexBufferOffset:U16(8) instanceCount:U16(10) baseInstance:U16(12)];
         draws++;
         break;
     }
     case 12: { /* {start 64, count 64, index ref, offset 64, instances 64, base instance 64, control points 16} */
-        if (!tess_factors) break;
         id<MTLBuffer> b = [self get:U32(16) kind:KIND_BUFFER task:task];
+        if (!patches_ok(U16(44), b, U64(20), U64(0), U64(8))) goto outside;
         [e drawPatches:U16(44) patchStart:(NSUInteger)U64(0) patchCount:(NSUInteger)U64(8) patchIndexBuffer:b patchIndexBufferOffset:(NSUInteger)U64(20)
          instanceCount:(NSUInteger)U64(28) baseInstance:(NSUInteger)U64(36)];
         draws++;
         break;
     }
     case 14: { /* {start 64, count 64, patch index ref, offset 64, control point index ref, offset 64, instances 64, base instance 64, control points 16} */
-        if (!tess_factors) break;
-        id<MTLBuffer> patches = [self get:U32(16) kind:KIND_BUFFER task:task], points = [self get:U32(28) kind:KIND_BUFFER task:task];
-        if (points) [e drawIndexedPatches:U16(56) patchStart:(NSUInteger)U64(0) patchCount:(NSUInteger)U64(8) patchIndexBuffer:patches patchIndexBufferOffset:(NSUInteger)U64(20)
-                  controlPointIndexBuffer:points controlPointIndexBufferOffset:(NSUInteger)U64(32) instanceCount:(NSUInteger)U64(40) baseInstance:(NSUInteger)U64(48)];
+        id<MTLBuffer> list = [self get:U32(16) kind:KIND_BUFFER task:task], points = [self get:U32(28) kind:KIND_BUFFER task:task];
+        if (!points) break;
+        if (!patches_ok(U16(56), list, U64(20), U64(0), U64(8)) || !in_range(U64(32), 2, points.length)) goto outside;
+        [e drawIndexedPatches:U16(56) patchStart:(NSUInteger)U64(0) patchCount:(NSUInteger)U64(8) patchIndexBuffer:list patchIndexBufferOffset:(NSUInteger)U64(20)
+            controlPointIndexBuffer:points controlPointIndexBufferOffset:(NSUInteger)U64(32) instanceCount:(NSUInteger)U64(40) baseInstance:(NSUInteger)U64(48)];
         draws++;
         break;
     }
     case 15: { /* {start 16, count 16, patch index ref, offset 16, control point index ref, offset 16, instances 16, base instance 16, control points 16} */
-        if (!tess_factors) break;
-        id<MTLBuffer> patches = [self get:U32(4) kind:KIND_BUFFER task:task], points = [self get:U32(10) kind:KIND_BUFFER task:task];
-        if (points) [e drawIndexedPatches:U16(20) patchStart:U16(0) patchCount:U16(2) patchIndexBuffer:patches patchIndexBufferOffset:U16(8)
+        id<MTLBuffer> list = [self get:U32(4) kind:KIND_BUFFER task:task], points = [self get:U32(10) kind:KIND_BUFFER task:task];
+        if (!points) break;
+        if (!patches_ok(U16(20), list, U16(8), U16(0), U16(2)) || !in_range(U16(14), 2, points.length)) goto outside;
+        [e drawIndexedPatches:U16(20) patchStart:U16(0) patchCount:U16(2) patchIndexBuffer:list patchIndexBufferOffset:U16(8)
                   controlPointIndexBuffer:points controlPointIndexBufferOffset:U16(14) instanceCount:U16(16) baseInstance:U16(18)];
         draws++;
         break;
     }
     case 18: { /* {patch index ref, indirect ref, patch index offset 64, indirect offset 64, control points 16} */
-        if (!tess_factors) break;
-        id<MTLBuffer> patches = [self get:U32(0) kind:KIND_BUFFER task:task], indirect = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (indirect) [e drawPatches:U16(24) patchIndexBuffer:patches patchIndexBufferOffset:(NSUInteger)U64(8) indirectBuffer:indirect indirectBufferOffset:(NSUInteger)U64(16)];
+        id<MTLBuffer> list = [self get:U32(0) kind:KIND_BUFFER task:task], indirect = [self get:U32(4) kind:KIND_BUFFER task:task];
+        if (!indirect) break;
+        if (!patches_ok(U16(24), list, U64(8), 0, 0) || !in_range(U64(16), sizeof(MTLDrawPatchIndirectArguments), indirect.length)) goto outside;
+        [e drawPatches:U16(24) patchIndexBuffer:list patchIndexBufferOffset:(NSUInteger)U64(8) indirectBuffer:indirect indirectBufferOffset:(NSUInteger)U64(16)];
         draws++;
         break;
     }
     case 19: { /* {patch index ref, control point index ref, indirect ref, then their three offsets, 64, and control points 16} */
-        if (!tess_factors) break;
-        id<MTLBuffer> patches = [self get:U32(0) kind:KIND_BUFFER task:task], points = [self get:U32(4) kind:KIND_BUFFER task:task], indirect = [self get:U32(8) kind:KIND_BUFFER task:task];
-        if (points && indirect) [e drawIndexedPatches:U16(36) patchIndexBuffer:patches patchIndexBufferOffset:(NSUInteger)U64(12) controlPointIndexBuffer:points
+        id<MTLBuffer> list = [self get:U32(0) kind:KIND_BUFFER task:task], points = [self get:U32(4) kind:KIND_BUFFER task:task], indirect = [self get:U32(8) kind:KIND_BUFFER task:task];
+        if (!points || !indirect) break;
+        if (!patches_ok(U16(36), list, U64(12), 0, 0) || !in_range(U64(20), 2, points.length) || !in_range(U64(28), sizeof(MTLDrawPatchIndirectArguments), indirect.length)) goto outside;
+        [e drawIndexedPatches:U16(36) patchIndexBuffer:list patchIndexBufferOffset:(NSUInteger)U64(12) controlPointIndexBuffer:points
                                 controlPointIndexBufferOffset:(NSUInteger)U64(20) indirectBuffer:indirect indirectBufferOffset:(NSUInteger)U64(28)];
         draws++;
         break;
@@ -2446,25 +2489,33 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         break;
     case 7: { /* {primitive, index type, ref, count, offset} */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(10)];
+        if (!b) break;
+        if (!indices_fit(b, U16(10), U16(8), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(10)];
         draws++;
         break;
     }
     case 6: {
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(16)];
+        if (!b) break;
+        if (!indices_fit(b, U64(16), U64(8), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(16)];
         draws++;
         break;
     }
     case 9: { /* {primitive, index type, ref, count 16, offset 16, instances 16} */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(10) instanceCount:U16(12)];
+        if (!b) break;
+        if (!indices_fit(b, U16(10), U16(8), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(10) instanceCount:U16(12)];
         draws++;
         break;
     }
     case 8: { /* {primitive, index type, ref, count 64, offset 64, instances 64} */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(16) instanceCount:(NSUInteger)U64(24)];
+        if (!b) break;
+        if (!indices_fit(b, U64(16), U64(8), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(8) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(16) instanceCount:(NSUInteger)U64(24)];
         draws++;
         break;
     }
@@ -2486,7 +2537,9 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         break;
     case 10: case 28: { /* {primitive, index type, ref, offset 64, count 64, instances 64, base vertex 64, base instance 64} */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(16) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(8)
+        if (!b) break;
+        if (!indices_fit(b, U64(8), U64(16), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:(NSUInteger)U64(16) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:(NSUInteger)U64(8)
                           instanceCount:(NSUInteger)U64(24) baseVertex:(NSInteger)U64(32) baseInstance:(NSUInteger)U64(40)];
         draws++;
         break;
@@ -2494,20 +2547,26 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
     case 11: case 29: { /* {primitive, index type, ref, offset 16, count 16, instances 16, base vertex 16, base instance 16}; 29's base vertex can be negative */
         id<MTLBuffer> b = [self get:U32(4) kind:KIND_BUFFER task:task];
         NSInteger base_vertex = tag == 29 ? (NSInteger)(int16_t)U16(14) : (NSInteger)U16(14);
-        if (b) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(10) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(8)
+        if (!b) break;
+        if (!indices_fit(b, U16(8), U16(10), U16(2))) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexCount:U16(10) indexType:(MTLIndexType)U16(2) indexBuffer:b indexBufferOffset:U16(8)
                           instanceCount:U16(12) baseVertex:base_vertex baseInstance:U16(16)];
         draws++;
         break;
     }
     case 16: { /* {ref, primitive 16, 2 unused, offset 64} */
         id<MTLBuffer> b = [self get:U32(0) kind:KIND_BUFFER task:task];
-        if (b) [e drawPrimitives:(MTLPrimitiveType)U16(4) indirectBuffer:b indirectBufferOffset:(NSUInteger)U64(8)];
+        if (!b) break;
+        if (!in_range(U64(8), sizeof(MTLDrawPrimitivesIndirectArguments), b.length)) goto outside;
+        [e drawPrimitives:(MTLPrimitiveType)U16(4) indirectBuffer:b indirectBufferOffset:(NSUInteger)U64(8)];
         draws++;
         break;
     }
     case 17: { /* {primitive, index type, index ref, indirect ref, index offset 64, indirect offset 64} */
         id<MTLBuffer> index = [self get:U32(4) kind:KIND_BUFFER task:task], indirect = [self get:U32(8) kind:KIND_BUFFER task:task];
-        if (index && indirect) [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexType:(MTLIndexType)U16(2) indexBuffer:index indexBufferOffset:(NSUInteger)U64(12)
+        if (!index || !indirect) break;
+        if (!indices_fit(index, U64(12), 1, U16(2)) || !in_range(U64(20), sizeof(MTLDrawIndexedPrimitivesIndirectArguments), indirect.length)) goto outside;
+        [e drawIndexedPrimitives:(MTLPrimitiveType)U16(0) indexType:(MTLIndexType)U16(2) indexBuffer:index indexBufferOffset:(NSUInteger)U64(12)
                                           indirectBuffer:indirect indirectBufferOffset:(NSUInteger)U64(20)];
         draws++;
         break;
@@ -2526,6 +2585,7 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
     case 155: {
         MTLSize s;
         memcpy(&s, r.p, sizeof s);
+        if (!tile_threads_ok(s)) goto outside;
         [e dispatchThreadsPerTile:s];
         break;
     }
@@ -2534,6 +2594,7 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         MTLRegion region;
         memcpy(&s, r.p, sizeof s);
         memcpy(&region, r.p + sizeof s, sizeof region);
+        if (!tile_threads_ok(s)) goto outside;
         SEL sel = sel_registerName("dispatchThreadsPerTile:inRegion:");
         if ([(id)e respondsToSelector:sel]) ((void (*)(id, SEL, MTLSize, MTLRegion))objc_msgSend)(e, sel, s, region);
         else [e dispatchThreadsPerTile:s];
@@ -2552,6 +2613,9 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         [self complain:[NSString stringWithFormat:@"render command %u (%u bytes) skipped", tag, r.size]];
         break;
     }
+    return;
+outside:
+    [self complain:@"draw with a size or a place in a buffer out of range skipped"];
 }
 
 /* Compute calls. Tags start at 200. */
@@ -2650,6 +2714,7 @@ static BOOL draw_ok(uint32_t tag, Rec r) {
         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
         if (tracing) fprintf(stderr, "trace:  dispatch %u %lux%lux%lu by %lux%lux%lu\n", tag, (unsigned long)a.width, (unsigned long)a.height,
                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
+        if (!group_ok(b)) { [self complain:@"dispatch with a threadgroup out of range skipped"]; break; }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
         else [e dispatchThreads:a threadsPerThreadgroup:b];
         break;
@@ -2771,7 +2836,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
    into its argument buffers. */
 - (void)info:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
     if (![self complete:tag rec:r]) return;
-    if (!call_bytes(tag)) {
+    if (tag < 450 || !call_bytes(tag)) { /* the other encoders' tags are in that table too */
         [self complain:[NSString stringWithFormat:@"info command %u (%u bytes) skipped", tag, r.size]];
         return;
     }
@@ -2798,8 +2863,8 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     HvObject *asked = [self object:ref task:task];
     HvObject *to = [self object:bufref task:task];
     if (to) refresh_pages(self, task, to);
-    static const uint32_t asks[] = {[450 - 450] = KIND_COMPUTE, [457 - 450] = KIND_RENDER | KIND_TILE, [460 - 450] = ~0u, [461 - 450] = KIND_BUFFER, [462 - 450] = KIND_TEXTURE,
-                                    [463 - 450] = KIND_HEAP, [464 - 450] = KIND_SAMPLER, [466 - 450] = KIND_RENDER | KIND_TILE, [467 - 450] = KIND_COMPUTE, [468 - 450] = KIND_DEPTH};
+    static const uint32_t asks[] = {[450 - 450] = KIND_COMPUTE, [457 - 450] = ANY_RENDER, [460 - 450] = ~0u, [461 - 450] = KIND_BUFFER, [462 - 450] = KIND_TEXTURE,
+                                    [463 - 450] = KIND_HEAP, [464 - 450] = KIND_SAMPLER, [466 - 450] = ANY_RENDER, [467 - 450] = KIND_COMPUTE, [468 - 450] = KIND_DEPTH};
     id obj = asked && (kind_of(asked) & asks[tag - 450]) ? asked->object : nil;
     uint8_t *out = to && to->mapped && in_range(off, 28, to->length) ? to->mapped + off : NULL;
     if (!out || !obj) {
@@ -2980,6 +3045,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             }
             continue;
         }
+        if (e && type != etype) { [e endEncoding]; e = nil; } /* said to go on with an encoder of another type */
         if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
         if (!e && type == 2) e = [cb blitCommandEncoder];
         etype = type;
@@ -2999,7 +3065,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
                     if (e) [e endEncoding];
                     e = nil; /* not ended twice if the next one fails */
                     e = [self beginPass:r task:task commandBuffer:cb];
-                    pipeline_set = tile_set = NO, tess_factors = NO;
+                    pipeline_set = patches_set = tile_set = tess_factors = NO;
                 } else if (e) {
                     if (etype == 0) [self render:e tag:tag rec:r task:task];
                     else if (etype == 1) [self compute:e tag:tag rec:r task:task];
@@ -3587,7 +3653,8 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         r->screen_dirty = NO;
         os_unfair_lock_unlock(&r->screen_lock);
         /* No CPU can enqueue more work. Delayed presentation blocks see
-           stopping before touching guest memory; already queued work drains. */
+           stopping before touching guest memory, and commands still queued,
+           of which there can be minutes' worth, are dropped. */
         dispatch_sync(r->worker, ^{ r->late = NO; });
         dispatch_sync(r->presenter, ^{});
         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
@@ -3626,7 +3693,8 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
     HvReplay *r = (__bridge HvReplay *)m;
     atomic_fetch_add(&r->queued, len + QUEUED_EACH);
     dispatch_async(r->worker, ^{
-        @autoreleasepool {
+        if (atomic_load(&r->stopping)) free(cmd);
+        else @autoreleasepool {
             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
