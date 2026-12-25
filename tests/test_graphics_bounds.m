@@ -1088,8 +1088,10 @@ static void test_places(HvReplay *r) {
             w32(p, spans[k].index), w32(p + 4, spans[k].count);
             NotedCalls *e = noted(lists[i].tag);
             call_on(r, e, lists[i].tag, (Rec){p, bytes});
-            CHECK(e->count == spans[k].ok, "call %u: %u at %u", lists[i].tag, spans[k].count, spans[k].index);
-            CHECK(!spans[k].ok || (e->range.location == spans[k].index && e->range.length == spans[k].count), "call %u: another range", lists[i].tag);
+            /* A GPU with a shorter table of textures gets those that it has room for. */
+            uint32_t want = !spans[k].ok ? 0 : most == 128 ? textures_that_fit(gpu_of(r->device), spans[k].index, spans[k].count) : spans[k].count;
+            CHECK(e->count == (want > 0), "call %u: %u at %u", lists[i].tag, spans[k].count, spans[k].index);
+            CHECK(!want || (e->range.location == spans[k].index && e->range.length == want), "call %u: another range", lists[i].tag);
         }
     }
     static const uint32_t offsets[] = {111, 126, 166, 207}, at[] = {0, 30, 31, 0xffffffff};
