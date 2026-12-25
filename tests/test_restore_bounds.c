@@ -280,8 +280,11 @@ static void test_fetch(void) {
     CHECK(fetch("file:///etc/hosts", 1) != CURLE_OK);
     CHECK(fetch("file:///etc/hosts", 0) != CURLE_OK);
     CHECK(fetch("data:text/plain,hello", 1) != CURLE_OK);
-    CHECK(fetch("http://\xff\xfe/", 1) != CURLE_OK);
     close(lfd);
+    /* No address: refused, where it ended the process */
+    CURL *c = curl_easy_init();
+    CHECK(curl_easy_perform(c) == CURLE_URL_MALFORMAT);
+    curl_easy_cleanup(c);
 }
 
 /* ---- usbmuxd ---- */

@@ -145,7 +145,10 @@ $(B)/test_metallib_bounds: tests/test_metallib_bounds.c devices/metallib.c devic
 	$(CC) $(CFLAGS) tests/test_metallib_bounds.c devices/metallib.c -o $@
 
 # The USB controller, the USB device port and the libusb stand-in, on requests that do not fit.
-$(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV) $(B)/libusb_shim.o $(B)/usb_host.o
+# The stand-in asks for the connection through the test's counted_online, so that the test knows when each event loop has.
+$(B)/test_libusb_shim.o: host/libusb_shim.c host/*.h devices/*.h | $(B)
+	$(CC) $(CFLAGS) -Dhv_vusb_online=counted_online -Ithird_party -c host/libusb_shim.c -o $@
+$(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV) $(B)/test_libusb_shim.o $(B)/usb_host.o
 	$(CC) $(CFLAGS) -Ithird_party $^ $(METAL_LIBS) -o $@
 
 # The virtio devices, the guest's network and the interrupt controller, on rings, lengths and offsets that do not fit.

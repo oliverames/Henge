@@ -393,6 +393,16 @@ static uint8_t config[256];
 static uint16_t config_len;
 static atomic_int stop_guest;
 static atomic_int reconnect_on_reset; /* the next bus reset meets a guest that starts a new connection */
+static atomic_int lookers;            /* how many new threads have asked which connection there is */
+
+/* The stand-in's hv_vusb_online here: the Makefile gives it this name. */
+int counted_online(HvVirtioUsb *d, uint32_t *session);
+int counted_online(HvVirtioUsb *d, uint32_t *session) {
+    int on = hv_vusb_online(d, session);
+    static _Thread_local int looked;
+    if (!looked++) atomic_fetch_add(&lookers, 1);
+    return on;
+}
 
 static void *guest(void *arg) {
     (void)arg;
@@ -404,7 +414,9 @@ static void *guest(void *arg) {
             continue;
         }
         if (q.type == HV_VUSB_REQ_RESET && atomic_exchange(&reconnect_on_reset, 0)) {
-            usleep(300000); /* let the other event loop come to wait for this enumeration */
+            /* Go on once the other event loop has seen this connection too: it then waits for this enumeration. */
+            for (int i = 0; i < 10000 && atomic_load(&lookers) < 2; i++) usleep(500);
+            CHECK(atomic_load(&lookers) == 2);
             hv_vusb_set_online(port, 1);
         } else if (q.type == HV_VUSB_REQ_RESET) {
             hv_vusb_put_response(port, HV_VUSB_RSP_RESET, 0, NULL, 0);
@@ -571,8 +583,9 @@ static void test_reconnect_while_enumerating(libusb_context *a, libusb_context *
     int events = LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, any = LIBUSB_HOTPLUG_MATCH_ANY;
     CHECK(libusb_hotplug_register_callback(a, events, LIBUSB_HOTPLUG_ENUMERATE, any, any, any, on_hotplug, &seen_a, &ha) == 0);
     CHECK(libusb_hotplug_register_callback(b, events, LIBUSB_HOTPLUG_ENUMERATE, any, any, any, on_hotplug, &seen_b, &hb) == 0);
-    atomic_store(&reconnect_on_reset, 1);
     hv_vusb_set_online(port, 1);
+    atomic_store(&lookers, 0);
+    atomic_store(&reconnect_on_reset, 1);
     pthread_t ta, tb;
     int have_a = pthread_create(&ta, NULL, loop_thread, a) == 0, have_b = pthread_create(&tb, NULL, loop_thread, b) == 0;
     CHECK(have_a && have_b);
