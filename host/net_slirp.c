@@ -25,6 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if !SLIRP_CHECK_VERSION(4, 9, 5)
+#error "libslirp 4.9.5 or later is needed: brew upgrade libslirp, or ios/scripts/fetch_deps.sh for iOS"
+#endif
+
 #define QUEUE 512
 #define MAX_FRAME 65550
 #define MAX_TIMERS 64

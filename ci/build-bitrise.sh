@@ -30,16 +30,15 @@ git -C "$HUSK_ROOT" fetch --depth 1 origin "$HUSK_REV"
 git -C "$HUSK_ROOT" checkout --detach "$HUSK_REV"
 cd "$HUSK_ROOT"
 ./scripts/fetch_sources.sh
-./scripts/build_ios.sh libffi glib libslirp
+./scripts/build_ios.sh libffi glib
 ./scripts/build_rppairing_ios.sh
 
 export HUSK="$HUSK_ROOT"
-export IOS_DEPS="$HUSK_ROOT/build/ios-arm64/sysroot"
 for dep in libhusk_rppairing.a; do
     test -s "$HUSK_ROOT/build/ios-arm64/lib/$dep"
 done
-for dep in libslirp.a libglib-2.0.a libintl.a libpcre2-8.a; do
-    test -s "$IOS_DEPS/lib/$dep" || {
+for dep in libglib-2.0.a libintl.a libpcre2-8.a; do
+    test -s "$HUSK_ROOT/build/ios-arm64/sysroot/lib/$dep" || {
         echo "Missing Husk iOS dependency: $dep" >&2
         exit 1
     }
