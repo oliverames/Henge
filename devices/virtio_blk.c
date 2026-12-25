@@ -28,6 +28,12 @@
 /* Ranges one discard or write-zeroes request may carry (max_discard_seg, max_write_zeroes_seg). */
 #define ZERO_SEGS 32
 
+/* The most one request may move, and what may be queued before the rest waits in the guest's ring. Pausing and
+   stopping finish everything queued first, so this bounds that wait. Far more than a guest's request (8 segments)
+   carries. A discard or write-zeroes request counts as the whole disk, the most its ranges can name: eight at once
+   on a 32 MB aux disk. */
+#define MAX_BYTES (256u << 20)
+
 /* Disk I/O straight between the file and the guest's buffers: the
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
@@ -60,13 +66,20 @@ static uint32_t readable(const HvVirtqElem *e) {
     return n;
 }
 
-/* Worker thread. */
-static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
+static uint64_t all_bytes(const HvVirtqElem *e) {
+    uint64_t n = 0;
+    for (int s = 0; s < e->nseg; s++) n += e->seg[s].len;
+    return n;
+}
+
+/* Worker thread. Requests here hold at most MAX_BYTES, so the 32-bit sums above do not wrap. */
+static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t type, uint32_t *written) {
     HvVirtio *v = &b->vio;
     struct { uint32_t type, reserved; uint64_t sector; } hdr;
     uint32_t wlen = hv_virtq_writable(e);
     *written = 0;
     if (wlen < 1 || hv_virtq_read(v, e, 0, &hdr, sizeof hdr) != sizeof hdr) return -1;
+    hdr.type = type; /* as notify read it, and counted the request by */
     uint32_t data = wlen - 1; /* the status byte is the last writable one */
     uint8_t status = S_OK;
     switch (hdr.type) {
@@ -94,11 +107,16 @@ static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
             status = (v->driver_features & feature) ? S_IOERR : S_UNSUPP;
             break;
         }
+        uint64_t room = b->disk->size; /* the ranges name a sector once: together no more than the disk */
         for (uint32_t at = 0; at < rlen && status == S_OK; at += 16) {
             struct { uint64_t sector; uint32_t num_sectors, flags; } r;
-            if (hv_virtq_read(v, e, (uint32_t)sizeof hdr + at, &r, sizeof r) != sizeof r ||
-                hv_disk_zero(b->disk, r.sector * 512, (uint64_t)r.num_sectors * 512) != 0)
+            if (hv_virtq_read(v, e, (uint32_t)sizeof hdr + at, &r, sizeof r) != sizeof r) {
                 status = S_IOERR;
+                break;
+            }
+            uint64_t n = (uint64_t)r.num_sectors * 512;
+            if (n > room || hv_disk_zero(b->disk, r.sector * 512, n) != 0) status = S_IOERR;
+            else room -= n;
         }
         break;
     }
@@ -152,8 +170,7 @@ static void *worker(void *opaque) {
             pthread_cond_wait(&b->cv, &b->mu);
         }
         HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];
-        uint32_t type = 0;
-        hv_virtq_read(&b->vio, &r->e, 0, &type, 4);
+        uint32_t type = r->type;
         int fence = type == T_FLUSH || type == T_APPLE_BARRIER;
         b->claimed++;
         if (fence) {
@@ -164,7 +181,7 @@ static void *worker(void *opaque) {
         pthread_mutex_unlock(&b->mu);
 
         uint64_t t0 = stats ? now_us() : 0;
-        if (handle(b, &r->e, &r->written) != 0) r->written = 0;
+        if (handle(b, &r->e, type, &r->written) != 0) r->written = 0;
         if (stats) {
             uint64_t t1 = now_us();
             busy += t1 - t0, reqs++, bytes += r->written > 1 ? r->written : readable(&r->e);
@@ -190,26 +207,46 @@ static void *worker(void *opaque) {
     return NULL;
 }
 
-/* CPU thread: hand everything the driver made available to the worker, while the ring has room. */
+/* The status byte (the last writable one) of a request no worker sees. Its lengths can add up to any size. */
+static void fail_request(HvVirtio *v, const HvVirtqElem *e) {
+    for (int s = e->nseg - 1; s >= 0; s--) {
+        if (!e->seg[s].write || !e->seg[s].len) continue;
+        uint8_t *p = hv_phys_ptr(v->m, e->seg[s].addr + e->seg[s].len - 1, 1);
+        if (p) *p = S_IOERR;
+        return;
+    }
+}
+
+/* CPU thread: hand everything the driver made available to the worker, while the ring has room. What stays
+   behind for room is taken when a request before it completes. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
     int any = 0;
-    while (b->submitted - b->published < HV_VBLK_RING) {
+    if (b->stopping) return; /* nobody to work on it: it stays in the guest's ring until the workers are back */
+    for (uint32_t left = v->q[q].size; left && b->submitted - b->published < HV_VBLK_RING && b->queued_bytes < MAX_BYTES; left--) {
         HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
-        if (got < 0) {
+        if (got == 0) break;
+        uint64_t bytes = all_bytes(&r->e);
+        if (got < 0 || bytes > MAX_BYTES) {
             /* A chain this model cannot follow (too many segments, or outside
-               RAM): it is already taken from the ring, so it must still be
-               completed, or the guest loses that request slot for good. */
-            fprintf(stderr, "virtio-blk: broken request chain (%d segments seen), failing it\n", r->e.nseg);
-            uint8_t st = S_IOERR;
-            if (hv_virtq_writable(&r->e)) hv_virtq_write(v, &r->e, hv_virtq_writable(&r->e) - 1, &st, 1);
+               RAM) or carry: it is already taken from the ring, so it must still
+               be completed, or the guest loses that request slot for good. */
+            static int said;
+            if (said++ < 20)
+                fprintf(stderr, "virtio-blk: %s request (%d segments seen, %llu bytes), failing it\n", got < 0 ? "broken" : "too large",
+                        r->e.nseg, (unsigned long long)bytes);
+            fail_request(v, &r->e);
             hv_virtq_push(v, q, &r->e, 1);
             hv_virtio_interrupt(v);
             continue;
         }
-        if (got == 0) break;
         r->q = q;
+        r->type = 0;
+        hv_virtq_read(v, &r->e, 0, &r->type, 4);
+        if (r->type == T_DISCARD || r->type == T_WRITE_ZEROES) bytes += b->disk->size;
+        r->bytes = bytes;
+        b->queued_bytes += bytes;
         pthread_mutex_lock(&b->mu);
         __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&b->mu);
@@ -239,6 +276,7 @@ int hv_virtio_blk_start(HvVirtioBlk *b) {
     pthread_mutex_lock(&b->mu);
     b->stopping = 0;
     pthread_mutex_unlock(&b->mu);
+    b->look = 1;
     for (int i = 0; i < HV_VBLK_WORKERS; i++) {
         if (pthread_create(&b->worker[i], NULL, worker, b) != 0) break;
         b->workers_started++;
@@ -273,6 +311,7 @@ void hv_virtio_blk_poll(HvVirtioBlk *b) {
         if (r->pushed || !__atomic_load_n(&r->done, __ATOMIC_ACQUIRE)) continue;
         hv_virtq_push(&b->vio, r->q, &r->e, r->written);
         r->pushed = 1;
+        b->queued_bytes -= r->bytes;
         q = r->q;
         b->requests++;
     }
@@ -282,9 +321,14 @@ void hv_virtio_blk_poll(HvVirtioBlk *b) {
         __atomic_store_n(&r->done, 0, __ATOMIC_RELAXED);
         b->published++;
     }
-    if (q < 0) return;
-    hv_virtio_interrupt(&b->vio);
-    notify(&b->vio, q); /* requests that waited for room in the ring */
+    if (q >= 0) {
+        hv_virtio_interrupt(&b->vio);
+        notify(&b->vio, q); /* requests that waited for room in the ring */
+    }
+    if (b->look && (b->vio.status & 4) && b->vio.q[0].enabled) { /* DRIVER_OK */
+        b->look = 0;
+        notify(&b->vio, 0);
+    }
 }
 
 HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant) {
@@ -297,6 +341,7 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     v->dev = b;
     v->notify = notify;
     b->disk = disk;
+    b->look = 1; /* a restored machine's ring */
     b->ring = calloc(HV_VBLK_RING, sizeof *b->ring);
     pthread_mutex_init(&b->mu, NULL);
     pthread_cond_init(&b->cv, NULL);

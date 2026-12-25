@@ -2851,6 +2851,7 @@ static void* _irecv_handle_device_add(void *userdata)
 		libusb_error = libusb_get_string_descriptor_ascii(usb_handle, devdesc.iSerialNumber, (unsigned char*)serial_str, sizeof(serial_str)-1);
 		if (libusb_error < 0) {
 			debug("%s: Failed to get string descriptor: %s\n", __func__, libusb_error_name(libusb_error));
+			libusb_close(usb_handle);
 			return 0;
 		}
 		libusb_close(usb_handle);
@@ -3068,6 +3069,14 @@ static void iokit_device_removed(void *refcon, io_iterator_t iterator)
 }
 #else /* !HAVE_IOKIT */
 #ifdef HAVE_LIBUSB_HOTPLUG_API
+/* HengeVM: the device may leave before the thread is done with it, so the thread has a reference of its own. */
+static void* _irecv_device_add_thread(void *userdata)
+{
+	_irecv_handle_device_add(userdata);
+	libusb_unref_device((libusb_device*)userdata);
+	return NULL;
+}
+
 static int _irecv_usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hotplug_event event, void *user_data)
 {
 	if (!_irecv_is_recovery_device(device)) {
@@ -3075,8 +3084,10 @@ static int _irecv_usb_hotplug_cb(libusb_context *ctx, libusb_device *device, lib
 	}
 	if (event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED) {
 		THREAD_T th_device;
-		if (thread_new(&th_device, _irecv_handle_device_add, device) != 0) {
+		libusb_ref_device(device);
+		if (thread_new(&th_device, _irecv_device_add_thread, device) != 0) {
 			debug("%s: FATAL: failed to create thread to handle device add\n", __func__);
+			libusb_unref_device(device);
 			return 0;
 		}
 		thread_detach(th_device);

@@ -26,12 +26,21 @@
 #include "libimobiledevice/reverse_proxy.h"
 #include "service.h"
 
+/* HengeVM: how far a control client is shut down. Its connections end with it and are always joined before it is freed. */
+enum reverse_proxy_stop {
+	RP_RUNNING = 0,
+	RP_STOP_COMMANDS, /* the control connection is over: finish what is open, take no more commands */
+	RP_STOP_ALL       /* the client is being freed: end the open connections too */
+};
+
 struct reverse_proxy_client_private {
 	service_client_t parent;
 	char* label;
 	int type;
 	int protoversion;
 	THREAD_T th_ctrl;
+	int stop; /* HengeVM: see enum reverse_proxy_stop */
+	reverse_proxy_client_t ctrl; /* HengeVM: the client whose stop this connection follows */
 	uint16_t conn_port;
 	reverse_proxy_log_cb_t log_cb;
 	void* log_cb_user_data;

@@ -54,6 +54,12 @@ LIMD_GLUE_API int socket_connect_unix(const char *filename);
 LIMD_GLUE_API int socket_create(const char *addr, uint16_t port);
 LIMD_GLUE_API int socket_connect_addr(struct sockaddr *addr, uint16_t port);
 LIMD_GLUE_API int socket_connect(const char *addr, uint16_t port);
+/* HengeVM: for connections a guest asks for. An address is public if it is not a private, link-local or multicast one,
+   nor one of this device's own at the moment, nor on a network that one of its interfaces is on. Hosts behind a router,
+   on other networks of the same site, count as public if their addresses are. socket_connect_public connects to public
+   addresses only. */
+LIMD_GLUE_API int socket_addr_is_public(const struct sockaddr *addr);
+LIMD_GLUE_API int socket_connect_public(const char *addr, uint16_t port);
 LIMD_GLUE_API int socket_check_fd(int fd, fd_mode fdm, unsigned int timeout);
 LIMD_GLUE_API int socket_accept(int fd, uint16_t port);
 

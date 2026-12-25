@@ -318,7 +318,7 @@ static void notify(HvVirtio *v, int q) {
     static HvVirtqElem e;
     if (q == CTLQ) {
         int any = 0;
-        while (hv_virtq_pop(v, q, &e) > 0) {
+        for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
             hv_virtq_push(v, q, &e, control(d, &e));
             any = 1;
         }
@@ -328,7 +328,7 @@ static void notify(HvVirtio *v, int q) {
         take_tx(d);
     } else if (q == RXQ) { /* no input stream: hand capture buffers straight back */
         int any = 0;
-        while (hv_virtq_pop(v, q, &e) > 0) {
+        for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
             uint8_t st[8] = {0};
             put32(st, S_BAD_MSG);
             hv_virtq_write(v, &e, 0, st, 8);

@@ -17,18 +17,34 @@ static void msg_free(HvVusbMsg *m) {
 static void drop_all_locked(HvVirtioUsb *d) {
     while (d->out_head != d->out_tail) msg_free(&d->out[d->out_head++ % HV_VUSB_RING]);
     while (d->in_head != d->in_tail) msg_free(&d->in[d->in_head++ % HV_VUSB_RING]);
+    d->in_bytes = 0;
 }
 
 static void put_msg(HvVirtioUsb *d, HvVusbMsg *m) {
     if (d->log) fprintf(stderr, "virtio-usb: response type %u ep %#x len %u\n", m->type, m->ep, m->len);
     pthread_mutex_lock(&d->mu);
-    if (d->in_tail - d->in_head < HV_VUSB_RING) d->in[d->in_tail++ % HV_VUSB_RING] = *m;
-    else msg_free(m);
+    if (d->in_tail - d->in_head < HV_VUSB_RING && m->len <= HV_VUSB_MAX_WAITING - d->in_bytes) {
+        d->in[d->in_tail++ % HV_VUSB_RING] = *m;
+        d->in_bytes += m->len;
+    } else
+        msg_free(m);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
 }
 
+/* A response too long to be an answer to any request: the host's transfer ends with an error. */
+static HvVusbMsg too_long(uint8_t ep) {
+    static int said;
+    if (said++ < 10) fprintf(stderr, "virtio-usb: response ep %#x is longer than %u bytes: refused\n", ep, HV_VUSB_MAX_RESPONSE);
+    return (HvVusbMsg){.type = HV_VUSB_RSP_ABORT, .ep = ep};
+}
+
 void hv_vusb_put_response(HvVirtioUsb *d, uint8_t type, uint8_t ep, const void *data, uint32_t len) {
+    if (len > HV_VUSB_MAX_RESPONSE) {
+        HvVusbMsg m = too_long(ep);
+        put_msg(d, &m);
+        return;
+    }
     HvVusbMsg m = {.type = type, .ep = ep, .len = len};
     if (len) {
         m.data = malloc(len);
@@ -64,17 +80,18 @@ static void drain_responses(HvVirtioUsb *d) {
     HvVirtio *v = &d->vio;
     static HvVirtqElem e;
     int any = 0;
-    while (hv_virtq_pop(v, RSPQ, &e) > 0) {
-        uint32_t total = 0;
+    for (uint32_t left = v->q[RSPQ].size; left && hv_virtq_pop(v, RSPQ, &e) > 0; left--) {
+        uint64_t total = 0;
         for (int s = 0; s < e.nseg; s++)
             if (!e.seg[s].write) total += e.seg[s].len;
         uint8_t hdr[2] = {0, 0};
         if (total >= 2) hv_virtq_read(v, &e, 0, hdr, 2);
-        HvVusbMsg m = {.type = hdr[0], .ep = hdr[1], .len = total >= 2 ? total - 2 : 0};
-        if (m.len) {
-            m.data = malloc(m.len);
-            if (m.data) hv_virtq_read(v, &e, 2, m.data, m.len);
-            else m.len = 0;
+        HvVusbMsg m = {.type = hdr[0], .ep = hdr[1]};
+        if (total > 2 + HV_VUSB_MAX_RESPONSE) {
+            m = too_long(m.ep);
+        } else if (total > 2) {
+            m.data = malloc(total - 2);
+            if (m.data) m.len = hv_virtq_read(v, &e, 2, m.data, (uint32_t)total - 2); /* less if a buffer is not in RAM */
         }
         put_msg(d, &m);
         hv_virtq_push(v, RSPQ, &e, 0);
@@ -217,6 +234,7 @@ int hv_vusb_recv(HvVirtioUsb *d, uint8_t ep, HvVusbMsg *out, int timeout_ms) {
             HvVusbMsg *m = &d->in[i % HV_VUSB_RING];
             if (ep == 0xff || m->ep == ep || m->type == HV_VUSB_RSP_RESET) {
                 *out = *m;
+                d->in_bytes -= m->len;
                 for (uint32_t j = i; j != d->in_head; j--) d->in[j % HV_VUSB_RING] = d->in[(j - 1) % HV_VUSB_RING];
                 d->in_head++;
                 pthread_mutex_unlock(&d->mu);

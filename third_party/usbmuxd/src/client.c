@@ -950,8 +950,9 @@ static void input_buffer_process(struct mux_client *client)
 		if(client->ib_size < hdr->length)
 			return;
 	}
-	handle_command(client, hdr);
+	/* HengeVM: the command may close the client, so it is not touched afterwards */
 	client->ib_size = 0;
+	handle_command(client, hdr);
 }
 
 void client_process(int fd, short events)

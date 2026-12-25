@@ -35,6 +35,7 @@ typedef enum {
     CURLE_URL_MALFORMAT = 3,
     CURLE_COULDNT_CONNECT = 7,
     CURLE_WRITE_ERROR = 23,
+    CURLE_ABORTED_BY_CALLBACK = 42,
 } CURLcode;
 
 #define CURL_ERROR_SIZE 256
@@ -60,6 +61,7 @@ typedef enum {
     CURLOPT_POSTFIELDSIZE = 60,
     CURLOPT_SSL_VERIFYPEER = 64,
     CURLOPT_HTTPGET = 80,
+    CURLOPT_HENGE_PUBLIC_ONLY = 9001, /* not libcurl's: only http and https, and only hosts with public addresses */
 } CURLoption;
 
 typedef enum {

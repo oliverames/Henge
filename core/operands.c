@@ -45,11 +45,9 @@ static uint32_t dp_register(uint32_t insn) {
     if (op2 & 0x8) { /* data processing (3 source) */
         return HV_FIELD_RD | HV_FIELD_RN | HV_FIELD_RM | HV_FIELD_RA;
     }
-    if (op2 == 0x0 && ((insn >> 10) & 0x3f) != 0) {
-        /* RMIF, SETF8, SETF16: only Rn is a register. RMIF keeps an immediate in the
-           Rm bits and a flag mask in the Rd bits. */
-        return HV_FIELD_RN;
-    }
+    /* RMIF, SETF8, SETF16: only Rn is a register. RMIF keeps an immediate in the
+       Rm bits and a flag mask in the Rd bits. */
+    if ((insn & 0xffe07c10) == 0xba000400 || (insn & 0xffffbc1f) == 0x3a00080d) return HV_FIELD_RN;
     /* add/sub with carry, flag manipulation, conditional select, 2 source */
     return HV_FIELD_RD | HV_FIELD_RN | HV_FIELD_RM;
 }

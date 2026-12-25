@@ -534,18 +534,20 @@ void device_client_process(int device_id, struct mux_client *client, short event
  *   function returns.
  * @param payload_length number of bytes to copy from from
  *   the payload.
+ * @return 0 on success, -1 if the connection was torn down (and freed).
  */
-static void connection_device_input(struct mux_connection *conn, unsigned char *payload, uint32_t payload_length)
+static int connection_device_input(struct mux_connection *conn, unsigned char *payload, uint32_t payload_length)
 {
-	if((conn->ib_size + payload_length) > conn->ib_capacity) {
+	if(payload_length > conn->ib_capacity - conn->ib_size) {
 		usbmuxd_log(LL_ERROR, "Input buffer overflow on device %d connection %d->%d (space=%d, payload=%d)", conn->dev->id, conn->sport, conn->dport, conn->ib_capacity-conn->ib_size, payload_length);
 		connection_teardown(conn);
-		return;
+		return -1;
 	}
 	memcpy(conn->ib_buf + conn->ib_size, payload, payload_length);
 	conn->ib_size += payload_length;
 	conn->rx_recvd += payload_length;
 	update_connection(conn);
+	return 0;
 }
 
 void device_abort_connect(int device_id, struct mux_client *client)
@@ -700,6 +702,7 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 			if(client_notify_connect(conn->client, RESULT_OK) < 0) {
 				conn->client = NULL;
 				connection_teardown(conn);
+				return;
 			}
 			update_connection(conn);
 		}
@@ -710,7 +713,8 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 				conn->state = CONN_DYING;
 			connection_teardown(conn);
 		} else {
-			connection_device_input(conn, payload, payload_length);
+			if(connection_device_input(conn, payload, payload_length) < 0)
+				return;
 
 			// Device likes it best when we are prompty ACKing data
 			send_tcp_ack(conn);
@@ -783,7 +787,11 @@ void device_data_input(struct usb_device *usbdev, unsigned char *buffer, uint32_
 	}
 
 	struct mux_header *mhdr = (struct mux_header *)buffer;
-	int mux_header_size = ((dev->version < 2) ? 8 : sizeof(struct mux_header));
+	uint32_t mux_header_size = ((dev->version < 2) ? 8 : sizeof(struct mux_header));
+	if(length < mux_header_size) {
+		usbmuxd_log(LL_ERROR, "Incoming packet is too small (dev %d, %d)", dev->id, length);
+		return;
+	}
 	if(ntohl(mhdr->length) != length) {
 		usbmuxd_log(LL_ERROR, "Incoming packet size mismatch (dev %d, expected %d, got %d)", dev->id, ntohl(mhdr->length), length);
 		return;
@@ -806,7 +814,7 @@ void device_data_input(struct usb_device *usbdev, unsigned char *buffer, uint32_
 			device_version_input(dev, (struct version_header *)((char*)mhdr+mux_header_size));
 			break;
 		case MUX_PROTO_CONTROL:
-			payload = (unsigned char *)(mhdr+1);
+			payload = (unsigned char *)mhdr + mux_header_size;
 			payload_length = length - mux_header_size;
 			device_control_input(dev, payload, payload_length);
 			break;

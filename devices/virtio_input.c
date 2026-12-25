@@ -90,7 +90,7 @@ static void notify(HvVirtio *v, int q) {
     if (q != STATUSQ) return; /* new event buffers: delivered at the next poll */
     static HvVirtqElem e;
     int any = 0;
-    while (hv_virtq_pop(v, q, &e) > 0) {
+    for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
         hv_virtq_push(v, q, &e, 0);
         any = 1;
     }

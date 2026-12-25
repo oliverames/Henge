@@ -59,6 +59,13 @@ int hv_pvg_trace_on(void) {
 #include "../core/machine.h"
 
 #define MAX_CHANNELS 16
+/* Bytes the Metal side may have waiting before a channel or the mapper waits for it: as much as the largest ring, whose
+   table names 4096 pages. Commands name memory rather than carry it, so a normal guest stays far below. */
+#define QUEUED_MOST (64ull << 20)
+/* Mapper entries taken at one doorbell: a ring of 1 MB, where the driver's is a few pages at most. */
+#define MAPPER_MOST 65536
+/* The longest root ring. macOS's has 64 KB. */
+#define ROOT_RING_MOST (16u << 20)
 
 struct HvPvgLite {
     HvMachine *m;
@@ -68,7 +75,7 @@ struct HvPvgLite {
     uint32_t regs[0x1000 / 4]; /* +1000.. */
     uint64_t io_regs[0x40 / 8];
     uint32_t root_rp, status, chan_pending;
-    int root_pending, iosfc_pending;
+    int root_pending, iosfc_pending; /* iosfc_pending: mapper entries wait for the Metal side to catch up */
     uint64_t display_pa;
     uint64_t swaps;
     /* The last stamp handed to the worker per channel, and who is being drained. */
@@ -114,6 +121,12 @@ static const uint32_t device_info[][2] = {
 
 static uint32_t *guest32(HvPvgLite *p, uint64_t pa) { return hv_phys_ptr(p->m, pa, 4); }
 
+/* A guest word is read once and only the copy used: another CPU can change it at any moment. 0 outside RAM. */
+static uint32_t read32(HvPvgLite *p, uint64_t pa) {
+    uint32_t *w = guest32(p, pa);
+    return w ? __atomic_load_n(w, __ATOMIC_RELAXED) : 0;
+}
+
 static uint32_t reg(HvPvgLite *p, uint32_t off) { return p->regs[(off - 0x1000) / 4]; }
 
 static void do_root(HvPvgLite *p) {
@@ -121,13 +134,12 @@ static void do_root(HvPvgLite *p) {
     uint32_t off = reg(p, 0x1010), size = reg(p, 0x1004), wp = reg(p, 0x1008);
     if (!buf || size <= off) return;
     uint32_t ring = size - off;
+    if (ring > ROOT_RING_MOST) return;
     while (p->root_rp != wp) {
         uint32_t at = p->root_rp % ring, hdr[3];
-        for (int i = 0; i < 3; i++) {
-            uint32_t *w = guest32(p, buf + off + (at + 4u * i) % ring);
-            hdr[i] = w ? *w : 0;
-        }
-        if (hdr[1] < 12 || hdr[1] > ring) {
+        for (int i = 0; i < 3; i++) hdr[i] = read32(p, buf + off + (at + 4u * i) % ring);
+        uint32_t left = wp - p->root_rp; /* a command past the write pointer would step over the end of the loop */
+        if (left > ring || hdr[1] < 12 || hdr[1] > left) {
             fprintf(stderr, "hengevm: pvg-lite: bad root command %x length %x\n", hdr[0], hdr[1]);
             p->root_rp = wp;
             break;
@@ -135,7 +147,8 @@ static void do_root(HvPvgLite *p) {
         if (p->log) fprintf(stderr, "hengevm: pvg-lite: root op %x len %x stamp %x\n", hdr[0], hdr[1], hdr[2]);
         if ((hdr[0] & 0xffff) == 0x38 && hdr[1] >= 28) {
             uint32_t *id = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 24) % ring);
-            if (id && page && *id >> 1 < 512) p->task_root[*id >> 1] = *page;
+            uint32_t task = id ? __atomic_load_n(id, __ATOMIC_RELAXED) >> 1 : 512;
+            if (page && task < 512) p->task_root[task] = __atomic_load_n(page, __ATOMIC_RELAXED);
         }
         if ((hdr[0] & 0xffff) == 0x3a && hdr[1] >= 24) {
             uint32_t *count = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 20) % ring);
@@ -356,7 +369,7 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
                 for (int i = 0; i < 64; i++) fprintf(stderr, "%s%02x", i % 4 ? "" : " ", g[i]);
                 fprintf(stderr, "\n");
             }
-            if (off && off + 64 <= 0x4000) {
+            if (off && off <= 0x4000 - 64) {
                 fprintf(stderr, "hvgamma: page@off");
                 for (int i = 0; i < 64; i++) fprintf(stderr, "%s%02x", i % 4 ? "" : " ", d[off + i]);
                 fprintf(stderr, "\n");
@@ -558,7 +571,8 @@ static void tally_object(HvPvgLite *p, uint32_t task, uint32_t ref, const char *
    render, 1 compute, 2 blit, 4 info. */
 static void tally_buffer(HvPvgLite *p, uint32_t task, uint64_t off, uint64_t len) {
     uint32_t hdr[2];
-    uint64_t at = off, end = off + len;
+    uint64_t at = off, end;
+    if (len < 8 || len > 64u << 20 || __builtin_add_overflow(off, len, &end)) { p->bad++; return; } /* the limit is the replay's */
     if (task_read(p, task, at, hdr, 8)) {
         if (p->bad++ < 6) {
             uint32_t *root = task < 512 && p->task_root[task] ? hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000) : NULL;
@@ -569,7 +583,10 @@ static void tally_buffer(HvPvgLite *p, uint32_t task, uint64_t off, uint64_t len
                 uint32_t *t1 = t0[0] ? hv_phys_ptr(p->m, (uint64_t)(t0[0] & 0x7fffffff) << 14, 0x4000) : NULL;
                 if (t1) {
                     fprintf(stderr, " leaf[%llx]:", (unsigned long long)(off >> 14));
-                    for (int i = -2; i < 4; i++) fprintf(stderr, " %x", t1[(off >> 14) + i]);
+                    for (int i = -2; i < 4; i++) {
+                        int at = (int)((off >> 14) & 0xfff) + i;
+                        if (at >= 0 && at < 0x1000) fprintf(stderr, " %x", t1[at]);
+                    }
                 }
                 fprintf(stderr, "\n");
             }
@@ -586,9 +603,8 @@ static void tally_buffer(HvPvgLite *p, uint32_t task, uint64_t off, uint64_t len
         at += 8;
         type = hdr[1] & 0xff, cont = (hdr[1] >> 8) & 0xff;
     }
-    if (type > 5) { p->bad++; return; }
-    uint64_t seg_end = at + hdr[0];
-    if (seg_end > end) seg_end = end;
+    if (type > 5 || at - off > len) { p->bad++; return; }
+    uint64_t seg_end = hdr[0] < end - at ? at + hdr[0] : end;
     if (type == 0 && !cont) { /* a render pass description comes first: {tag, size} records until tag 0xffffffff? */
         uint32_t r[2];
         if (task_read(p, task, at, r, 8)) { p->bad++; return; }
@@ -602,10 +618,10 @@ static void tally_buffer(HvPvgLite *p, uint32_t task, uint64_t off, uint64_t len
             fprintf(stderr, "\n");
         }
     }
-    while (at + 8 <= seg_end) {
+    while (seg_end - at >= 8) {
         uint32_t r[2];
         if (task_read(p, task, at, r, 8)) { p->bad++; return; }
-        if (r[1] < 8 || at + r[1] > seg_end) { p->bad++; break; }
+        if (r[1] < 8 || r[1] > seg_end - at) { p->bad++; break; }
         if (r[0] < 256) p->counts[type][r[0]]++;
         if (type == 0) { /* the objects it names */
             uint32_t a[32] = {0}, c = r[1] - 8 > sizeof a ? sizeof a : r[1] - 8;
@@ -625,7 +641,7 @@ static void tally_exec(HvPvgLite *p, const uint32_t *table, uint32_t size, uint3
     uint32_t a[3];
     ring_read(p, table, size, rd + 12 + skip, a, 12);
     uint32_t task = a[0], resources = a[1], buffers = a[2];
-    if (buffers > 64 || 12 + skip + 12 + resources * 8 + buffers * 16 > len) { p->bad++; return; }
+    if (buffers > 64 || 12ull + skip + 12 + resources * 8ull + buffers * 16 > len) { p->bad++; return; }
     for (uint32_t i = 0; i < buffers; i++) {
         uint64_t b[2];
         ring_read(p, table, size, rd + 12 + skip + 12 + resources * 8 + i * 16, b, 16);
@@ -688,9 +704,9 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
        older ones as 0x400 apart put id 2k on the first half of "slot" k and never read id 2k+1 at all. */
     uint32_t per = p->old_driver ? 32 : 16, size = 0x4000 / per;
     uint64_t table = p->io_regs[0x10 / 8];
-    uint32_t *e = table ? hv_phys_ptr(p->m, table + (mapping / per) * 4ull, 4) : NULL;
-    if (!e || !(*e & 1)) return NULL;
-    return hv_phys_ptr(p->m, ((uint64_t)(*e & ~1u) << 12) + (mapping % per) * (uint64_t)size, size);
+    uint32_t e = table ? read32(p, table + (mapping / per) * 4ull) : 0;
+    if (!(e & 1)) return NULL;
+    return hv_phys_ptr(p->m, ((uint64_t)(e & ~1u) << 12) + (mapping % per) * (uint64_t)size, size);
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
@@ -703,7 +719,11 @@ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
     const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
     if (op == 1 && n >= 8) display_set_page(p, (uint64_t)args[1] << 14);
     else if (op == 2 && n >= 8) display_ack(p, args[1]);
-    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
+    else if (op == 8 && n >= 16) {
+        uint32_t a[10] = {0}; /* a swap that stops before the gamma words has none */
+        memcpy(a, args, n < sizeof a ? n : sizeof a);
+        display_swap(p, (uint64_t)a[3] << 32 | a[2], a);
+    }
 }
 
 /* The Metal side, made the first time the guest's GPU work needs it. */
@@ -736,10 +756,10 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         uint32_t hdr[3];
         for (int i = 0; i < 3; i++) {
             uint32_t at = (rd + 4u * i) % size;
-            uint32_t *w = guest32(p, ((uint64_t)table[at >> 14] << 14) + (at & 0x3fff));
-            hdr[i] = w ? *w : 0;
+            hdr[i] = read32(p, ((uint64_t)table[at >> 14] << 14) + (at & 0x3fff));
         }
-        if (hdr[1] < 12 || hdr[1] > size) {
+        uint32_t left = wr - rd; /* a command past the write pointer would step over the end of the loop */
+        if (left > size || hdr[1] < 12 || hdr[1] > left) {
             fprintf(stderr, "hengevm: pvg-lite: channel %u: bad command %x length %x at %x\n", ch, hdr[0], hdr[1], rd);
             rd = wr;
             break;
@@ -754,7 +774,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
         }
         ensure_metal(p);
         int blocked = 0;
-        for (uint32_t k = 0; p->metal && k < hdr[0] >> 16 && !blocked; k++) {
+        for (uint32_t k = 0; p->metal && k < hdr[0] >> 16 && 12 + 8 * (k + 1) <= hdr[1] && !blocked; k++) {
             /* {channel, stamp}, as many as bits 31..16 say: this waits for that channel's
                work, such as a swap for the drawing of the frame it shows. All of it goes
                through one worker in order, so everything up to the stamp has to be handed
@@ -781,11 +801,20 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             }
         }
         if (blocked) break;
+        uint32_t *copy = NULL;
+        if (p->metal) {
+            /* Too much waiting there, or no memory for more: the rest stays in the ring for a later poll. */
+            uint64_t queued = hv_pvg_metal_queued(p->metal);
+            if ((queued && queued + hdr[1] > QUEUED_MOST) || !(copy = malloc(hdr[1]))) {
+                p->chan_pending |= 1u << ch;
+                break;
+            }
+            ring_read(p, table, size, rd, copy, hdr[1]);
+            memcpy(copy, hdr, sizeof hdr); /* as checked above, whatever the ring says by now */
+        }
         channel_command(p, table, size, rd, hdr);
         p->submitted[ch] = hdr[2];
-        if (p->metal) {
-            uint32_t *copy = malloc(hdr[1]);
-            ring_read(p, table, size, rd, copy, hdr[1]);
+        if (copy) {
             hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
         } else {
             last = hdr[2], any = 1;
@@ -803,9 +832,15 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
 
 /* The mapper's ring: surfaces coming and going. The guest waits for its interrupt. */
 static void do_mapper(HvPvgLite *p) {
+    uint64_t ring = p->io_regs[0], size = p->io_regs[0x8 / 8], done = p->io_regs[0x20 / 8], want = p->io_regs[0x18 / 8];
+    p->iosfc_pending = 0;
+    if (want > done && size && (want - done > size || want - done > MAPPER_MOST)) {
+        fprintf(stderr, "hengevm: pvg-lite: mapper index %llx after %llx in a ring of %llx\n", (unsigned long long)want, (unsigned long long)done, (unsigned long long)size);
+        done = want;
+    }
     if (p->tally) {
-        uint64_t ring = p->io_regs[0], table = p->io_regs[0x10 / 8], size = p->io_regs[0x8 / 8], want = p->io_regs[0x18 / 8];
-        for (uint64_t i = p->io_regs[0x20 / 8]; i < want && size; i++) {
+        uint64_t table = p->io_regs[0x10 / 8];
+        for (uint64_t i = done; i < want && size; i++) {
             uint32_t *e = hv_phys_ptr(p->m, ring + (i % size) * 16, 16);
             uint32_t *t = table ? hv_phys_ptr(p->m, table, 64) : NULL;
             if (!e || !t) continue;
@@ -821,17 +856,22 @@ static void do_mapper(HvPvgLite *p) {
         }
     }
     if (p->metal) {
-        uint64_t ring = p->io_regs[0], size = p->io_regs[0x8 / 8], want = p->io_regs[0x18 / 8];
-        for (uint64_t i = p->io_regs[0x20 / 8]; i < want && size; i++) {
+        for (uint64_t i = done; i < want && size; i++) {
             uint32_t *e = hv_phys_ptr(p->m, ring + (i % size) * 16, 16);
-            if (e && e[0] == 2) hv_pvg_metal_unmap(p->metal, e[1]);
+            if (!e || __atomic_load_n(&e[0], __ATOMIC_RELAXED) != 2) continue;
+            if (hv_pvg_metal_queued(p->metal) > QUEUED_MOST) { /* the rest, and the interrupt, at a later poll */
+                p->io_regs[0x20 / 8] = i;
+                p->iosfc_pending = 1;
+                return;
+            }
+            hv_pvg_metal_unmap(p->metal, __atomic_load_n(&e[1], __ATOMIC_RELAXED));
         }
     }
-    p->io_regs[0x20 / 8] = p->io_regs[0x18 / 8];
+    p->io_regs[0x20 / 8] = want;
     hv_gicv3_pend(p->gic, p->iosfc_irq);
 }
 
-/* Device work no doorbell took care of: a channel that had to wait for another one's work.
+/* Device work no doorbell took care of: a channel that had to wait for another one's work, or for the Metal side.
    Note on display page +100/+104 and +68 in AppleParavirtDisplay (macOS 27):
    - start_hardware writes 0xc (bits 2 and 3) to +104 (interrupt mask).
    - handleHostInterrupt checks bit 2 (0x4 = connect/reconfigure -> createDisplayAttributes) and
@@ -847,6 +887,7 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
     vblank(p);
     display_follow(p);
+    if (p->iosfc_pending) do_mapper(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;

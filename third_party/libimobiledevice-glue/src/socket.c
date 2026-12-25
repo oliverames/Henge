@@ -1181,7 +1181,128 @@ int socket_connect_addr(struct sockaddr* addr, uint16_t port)
 	return sfd;
 }
 
-int socket_connect(const char *addr, uint16_t port)
+static int ipv4_is_public(uint32_t ip)
+{
+	static const struct { uint32_t net; int bits; } not_public[] = {
+		{ 0x00000000, 8 },  /* this host */
+		{ 0x0a000000, 8 },  /* private */
+		{ 0x64400000, 10 }, /* carrier-grade NAT, also used by private overlay networks */
+		{ 0x7f000000, 8 },  /* loopback */
+		{ 0xa9fe0000, 16 }, /* link-local */
+		{ 0xac100000, 12 }, /* private */
+		{ 0xc0a80000, 16 }, /* private */
+		{ 0xe0000000, 3 },  /* multicast, reserved, broadcast */
+	};
+	size_t i;
+	for (i = 0; i < sizeof(not_public) / sizeof(not_public[0]); i++) {
+		if (((ip ^ not_public[i].net) >> (32 - not_public[i].bits)) == 0)
+			return 0;
+	}
+	/* 198.18.0.0/15 passes: DNS of some VPN apps answers with it for every name */
+	return 1;
+}
+
+#ifndef _WIN32
+static size_t addr_bytes(int family, size_t *offset)
+{
+#ifdef AF_INET6
+	if (family == AF_INET6) {
+		*offset = offsetof(struct sockaddr_in6, sin6_addr);
+		return sizeof(struct in6_addr);
+	}
+#endif
+	*offset = offsetof(struct sockaddr_in, sin_addr);
+	return sizeof(struct in_addr);
+}
+#endif
+
+/* Whether an IPv4 or IPv6 address is one of this device's, or on the network of one of its interfaces. */
+static int addr_is_nearby(const struct sockaddr *addr)
+{
+#ifdef _WIN32
+	return 0;
+#else
+	struct ifaddrs *list = NULL, *ifa;
+	size_t offset, i, size = addr_bytes(addr->sa_family, &offset);
+	const uint8_t *a = (const uint8_t*)addr + offset;
+	int nearby = 0;
+
+	if (getifaddrs(&list) != 0) {
+		SOCKET_ERR(1, "getifaddrs(): %s\n", strerror(errno));
+		return 1; /* unknown, so not to be connected to */
+	}
+	for (ifa = list; ifa != NULL && !nearby; ifa = ifa->ifa_next) {
+		const uint8_t *own, *mask = (const uint8_t*)ifa->ifa_netmask;
+		size_t mask_size = offset + size;
+		int any = 0;
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != addr->sa_family) {
+			continue;
+		}
+		own = (const uint8_t*)ifa->ifa_addr + offset;
+		if (memcmp(a, own, size) == 0) {
+			nearby = 1;
+			break;
+		}
+		if (!mask || (ifa->ifa_flags & IFF_POINTOPOINT)) {
+			continue; /* a tunnel's or a carrier's prefix says nothing about who is on it */
+		}
+#ifdef __APPLE__
+		if (ifa->ifa_netmask->sa_len < mask_size) {
+			mask_size = ifa->ifa_netmask->sa_len; /* without the zeros at its end */
+		}
+#endif
+		for (i = 0; i < size; i++) {
+			uint8_t m = offset + i < mask_size ? mask[offset + i] : 0;
+			any |= m;
+			if ((a[i] ^ own[i]) & m) {
+				break;
+			}
+		}
+		nearby = any && i == size;
+	}
+	freeifaddrs(list);
+	return nearby;
+#endif
+}
+
+int socket_addr_is_public(const struct sockaddr *addr)
+{
+	if (addr->sa_family == AF_INET) {
+		return ipv4_is_public(ntohl(((const struct sockaddr_in*)addr)->sin_addr.s_addr)) && !addr_is_nearby(addr);
+	}
+#ifdef AF_INET6
+	if (addr->sa_family == AF_INET6) {
+		static const uint8_t nat64[4] = { 0x00, 0x64, 0xff, 0x9b }; /* 64:ff9b::/96 and 64:ff9b:1::/48 */
+		static const uint8_t zero[12] = { 0 };
+		const uint8_t *a = ((const struct sockaddr_in6*)addr)->sin6_addr.s6_addr;
+		const uint8_t *v4 = NULL;
+		/* what reaches an IPv4 address is judged by it: an IPv6-only network gets to IPv4 hosts through NAT64 */
+		if (memcmp(a, zero, 12) == 0) {
+			v4 = a + 12; /* compatible; also :: and ::1, which 0/8 covers */
+		} else if (memcmp(a, zero, 10) == 0 && a[10] == 0xff && a[11] == 0xff) {
+			v4 = a + 12; /* mapped */
+		} else if (memcmp(a, nat64, 4) == 0) {
+			v4 = a + 12;
+		} else if (a[0] == 0x20 && a[1] == 0x02) {
+			v4 = a + 2; /* 6to4 */
+		}
+		if (v4) {
+			struct sockaddr_in in;
+			memset(&in, '\0', sizeof(in));
+			in.sin_family = AF_INET;
+			memcpy(&in.sin_addr, v4, 4);
+			if (!socket_addr_is_public((struct sockaddr*)&in)) return 0;
+		}
+		if ((a[0] & 0xfe) == 0xfc) return 0;                      /* fc00::/7, unique local */
+		if (a[0] == 0xfe && (a[1] & 0x80) == 0x80) return 0;      /* fe80::/10 link-local, fec0::/10 site-local */
+		if (a[0] == 0xff) return 0;                               /* multicast */
+		return !addr_is_nearby(addr);
+	}
+#endif
+	return 0;
+}
+
+static int connect_to_host(const char *addr, uint16_t port, int public_only)
 {
 	int sfd = -1;
 	int yes = 1;
@@ -1211,6 +1332,10 @@ int socket_connect(const char *addr, uint16_t port)
 	}
 
 	for (rp = result; rp != NULL; rp = rp->ai_next) {
+		if (public_only && !socket_addr_is_public(rp->ai_addr)) {
+			errno = EACCES;
+			continue;
+		}
 		sfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
 		if (sfd == -1) {
 			continue;
@@ -1305,6 +1430,16 @@ int socket_connect(const char *addr, uint16_t port)
 	}
 
 	return sfd;
+}
+
+int socket_connect(const char *addr, uint16_t port)
+{
+	return connect_to_host(addr, port, 0);
+}
+
+int socket_connect_public(const char *addr, uint16_t port)
+{
+	return connect_to_host(addr, port, 1);
 }
 
 int socket_check_fd(int fd, fd_mode fdm, unsigned int timeout)
