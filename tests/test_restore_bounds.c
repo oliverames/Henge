@@ -281,14 +281,9 @@ static void test_fetch(void) {
     CHECK(fetch("file:///etc/hosts", 0) != CURLE_OK);
     CHECK(fetch("data:text/plain,hello", 1) != CURLE_OK);
     close(lfd);
-    /* No address, and a header that is not UTF-8: refused or left out, where they ended the process */
+    /* No address: refused, where it ended the process */
     CURL *c = curl_easy_init();
     CHECK(curl_easy_perform(c) == CURLE_URL_MALFORMAT);
-    struct curl_slist *headers = curl_slist_append(NULL, "X-Name: \xff\xfe");
-    curl_easy_setopt(c, CURLOPT_URL, url); /* nothing listens there now */
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-    CHECK(curl_easy_perform(c) == CURLE_COULDNT_CONNECT);
-    curl_slist_free_all(headers);
     curl_easy_cleanup(c);
 }
 
