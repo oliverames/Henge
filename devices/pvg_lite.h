@@ -23,6 +23,8 @@ typedef struct HvPvgMetal HvPvgMetal;
 HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite);
 void hv_pvg_metal_destroy(HvPvgMetal *m);
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t channel, uint32_t *command, uint32_t length);
+/* Bytes of commands and unmaps handed over and not yet done with, their bookkeeping counted in. */
+uint64_t hv_pvg_metal_queued(HvPvgMetal *m);
 int hv_pvg_metal_snapshot(HvPvgMetal *m, uint8_t *bgra, uint32_t width, uint32_t height);
 int hv_pvg_lite_snapshot(HvPvgLite *p, uint8_t *bgra, uint32_t width, uint32_t height);
 typedef struct HvPvgCursor { uint32_t width, height; int32_t hot_x, hot_y; int32_t scale; int32_t shown; } HvPvgCursor;

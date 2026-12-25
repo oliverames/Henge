@@ -344,6 +344,20 @@ static int config_set_system_buid(const char *system_buid)
 	return config_set_value(CONFIG_SYSTEM_BUID_KEY, plist_new_string(system_buid));
 }
 
+/* HengeVM: a device names its own udid, and the udid becomes a file name. */
+static int config_udid_valid(const char *udid)
+{
+	if (!udid || !*udid)
+		return 0;
+	for (const char *u = udid; *u != '\0'; u++) {
+		if (!isalnum((unsigned char)*u) && (*u != '-')) {
+			usbmuxd_log(LL_ERROR, "ERROR: %s: udid contains invalid character.\n", __func__);
+			return 0;
+		}
+	}
+	return 1;
+}
+
 /**
  * Determines whether a pairing record is present for the given device.
  *
@@ -354,7 +368,7 @@ static int config_set_system_buid(const char *system_buid)
 int config_has_device_record(const char *udid)
 {
 	int res = 0;
-	if (!udid) return 0;
+	if (!config_udid_valid(udid)) return 0;
 
 	/* ensure config directory exists */
 	if (config_create_config_dir() < 0) {
@@ -423,18 +437,8 @@ int config_set_device_record(const char *udid, char* record_data, uint64_t recor
 {
 	int res = 0;
 
-	if (!udid || !record_data || record_size < 8)
+	if (!config_udid_valid(udid) || !record_data || record_size < 8)
 		return -EINVAL;
-
-	/* verify udid input */
-	const char* u = udid;
-	while (*u != '\0') {
-		if (!isalnum(*u) && (*u != '-')) {
-			usbmuxd_log(LL_ERROR, "ERROR: %s: udid contains invalid character.\n", __func__);
-			return -EINVAL;
-		}
-		u++;
-	}
 
 	plist_t plist = NULL;
 	plist_from_memory(record_data, record_size, &plist, NULL);
@@ -484,6 +488,9 @@ int config_get_device_record(const char *udid, char **record_data, uint64_t *rec
 {
 	int res = 0;
 
+	if (!config_udid_valid(udid))
+		return -EINVAL;
+
 	/* ensure config directory exists */
 	if (config_create_config_dir() < 0) {
 		usbmuxd_log(LL_ERROR, "ERROR: Failed to create config directory\n");
@@ -516,6 +523,9 @@ int config_remove_device_record(const char *udid)
 {
 	int res = 0;
 
+	if (!config_udid_valid(udid))
+		return -EINVAL;
+
 	/* build file path */
 	const char *config_path = config_get_config_dir();
 	char *device_record_file = string_concat(config_path, DIR_SEP_S, udid, CONFIG_EXT, NULL);
@@ -535,6 +545,9 @@ static int config_device_record_get_value(const char *udid, const char *key, pli
 {
 	const char *config_path = NULL;
 	char *config_file = NULL;
+
+	if (!config_udid_valid(udid))
+		return 0;
 
 	config_path = config_get_config_dir();
 	config_file = string_concat(config_path, DIR_SEP_S, udid, CONFIG_EXT, NULL);

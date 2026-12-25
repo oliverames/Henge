@@ -35,6 +35,10 @@
 #define HV_VUSB_RSP_PAUSED 5
 
 #define HV_VUSB_RING 256
+/* The largest response taken from the guest, and the most response data waiting for the host. The guest answers
+   the host's reads: usbmux's are 16 KB, control reads at most 64 KB, and a device write can run past one read. */
+#define HV_VUSB_MAX_RESPONSE (4u << 20)
+#define HV_VUSB_MAX_WAITING (64u << 20)
 
 typedef struct HvVusbMsg {
     uint8_t type, ep;
@@ -50,6 +54,7 @@ typedef struct HvVirtioUsb {
     uint32_t out_head, out_tail;
     HvVusbMsg in[HV_VUSB_RING];    /* responses waiting for the host */
     uint32_t in_head, in_tail;
+    uint32_t in_bytes;             /* data in `in` */
     uint32_t session;              /* bumps on every connect and disconnect */
     int online;                    /* a front-end is connected */
     int pci_on;                    /* the PCI front-end saw DRIVER_OK */
@@ -76,7 +81,8 @@ void hv_vusb_flush(HvVirtioUsb *d);
 
 /* For the boot ROM's front-end (bdif channel 0x100000, the same messages
    over Apple's MMIO transport): connect or disconnect, take the next request
-   (1 if there was one; free m->data), hand over a response. */
+   (1 if there was one; free m->data), hand over a response. One longer than
+   HV_VUSB_MAX_RESPONSE reaches the host as an abort without data. */
 void hv_vusb_set_online(HvVirtioUsb *d, int on);
 int hv_vusb_take_request(HvVirtioUsb *d, HvVusbMsg *m);
 void hv_vusb_put_response(HvVirtioUsb *d, uint8_t type, uint8_t ep, const void *data, uint32_t len);

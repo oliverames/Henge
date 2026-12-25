@@ -151,7 +151,8 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t n) {
 
 /* The reply frame, from 10.0.2.3:53 to the guest's port, with rcode and the answers that fit. */
 static void reply(Query *q, int rcode) {
-    static const size_t cap = 14 + 20 + 8 + 4096;
+    enum { MAX_REPLY = 4096 };
+    static const size_t cap = 14 + 20 + 8 + MAX_REPLY;
     uint8_t *f = calloc(1, cap);
     if (!f) return;
     const uint8_t *in = q->frame;
@@ -166,7 +167,7 @@ static void reply(Query *q, int rcode) {
     dns[3] = (uint8_t)(0x80 | (rcode & 15));   /* RA */
     wr16(dns + 4, 1);
     wr16(dns + 8, 0);
-    uint32_t limit = q->udp_max, n = qlen, nans = 0;
+    uint32_t limit = q->udp_max < MAX_REPLY ? q->udp_max : MAX_REPLY, n = qlen, nans = 0;
     int truncated = 0;
     for (int i = 0; i < q->nans; i++) {
         const Answer *a = &q->ans[i];
@@ -279,7 +280,8 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
     const uint8_t *udp = ip + ihl;
     if (rd16(udp + 2) != 53) return 0;
     uint32_t udplen = rd16(udp + 4);
-    if (udplen < 8 + 12 || udplen > iplen - ihl || udplen - 8 > MAX_QUERY) return 0;
+    /* The datagram fills the packet: 14 + iplen then fits Query.frame. */
+    if (udplen < 8 + 12 || udplen != iplen - ihl || udplen - 8 > MAX_QUERY) return 0;
     const uint8_t *dns = udp + 8;
     uint32_t dlen = udplen - 8;
     /* A standard query with one question and nothing else but maybe an OPT record. */

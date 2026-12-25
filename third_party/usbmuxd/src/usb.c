@@ -60,6 +60,7 @@ struct usb_device {
 	uint8_t interface, ep_in, ep_out;
 	struct collection rx_xfers;
 	struct collection tx_xfers;
+	struct collection ctrl_xfers; /* HengeVM: the control requests in flight, which use the handle and this struct */
 	int wMaxPacketSize;
 	uint64_t speed;
 	struct libusb_device_descriptor devdesc;
@@ -87,6 +88,9 @@ static void usb_disconnect(struct usb_device *dev)
 		return;
 	}
 
+	// the callbacks below start nothing new for a dead device
+	dev->alive = 0;
+
 	// kill the rx xfer and tx xfers and try to make sure the callbacks
 	// get called before we free the device
 	FOREACH(struct libusb_transfer *xfer, &dev->rx_xfers) {
@@ -99,8 +103,13 @@ static void usb_disconnect(struct usb_device *dev)
 		libusb_cancel_transfer(xfer);
 	} ENDFOREACH
 
+	FOREACH(struct libusb_transfer *xfer, &dev->ctrl_xfers) {
+		usbmuxd_log(LL_DEBUG, "usb_disconnect: cancelling control xfer %p", xfer);
+		libusb_cancel_transfer(xfer);
+	} ENDFOREACH
+
 	// Busy-wait until all xfers are closed
-	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers)) {
+	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers) || collection_count(&dev->ctrl_xfers)) {
 		struct timeval tv;
 		int res;
 
@@ -114,6 +123,7 @@ static void usb_disconnect(struct usb_device *dev)
 
 	collection_free(&dev->tx_xfers);
 	collection_free(&dev->rx_xfers);
+	collection_free(&dev->ctrl_xfers);
 	libusb_release_interface(dev->handle, dev->interface);
 	libusb_close(dev->handle);
 	dev->handle = NULL;
@@ -207,10 +217,12 @@ static void rx_callback(struct libusb_transfer *xfer)
 {
 	struct usb_device *dev = xfer->user_data;
 	usbmuxd_log(LL_SPEW, "RX callback dev %d-%d len %d status %d", dev->bus, dev->address, xfer->actual_length, xfer->status);
-	if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+	int resubmitted = 0;
+	if(xfer->status == LIBUSB_TRANSFER_COMPLETED && dev->alive) {
 		device_data_input(dev, xfer->buffer, xfer->actual_length);
-		libusb_submit_transfer(xfer);
-	} else {
+		resubmitted = libusb_submit_transfer(xfer) == 0;
+	}
+	if(!resubmitted) {
 		switch(xfer->status) {
 			case LIBUSB_TRANSFER_COMPLETED: //shut up compiler
 			case LIBUSB_TRANSFER_ERROR:
@@ -273,7 +285,8 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 	unsigned int di, si;
 	struct usb_device *usbdev = transfer->user_data;
 
-	if(transfer->status != LIBUSB_TRANSFER_COMPLETED) {
+	collection_remove(&usbdev->ctrl_xfers, transfer);
+	if(transfer->status != LIBUSB_TRANSFER_COMPLETED || !usbdev->alive) {
 		usbmuxd_log(LL_ERROR, "Failed to request serial for device %d-%d (%i)", usbdev->bus, usbdev->address, transfer->status);
 		libusb_free_transfer(transfer);
 		return;
@@ -304,7 +317,7 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 
 	/* Finish setup now */
 	if(device_add(usbdev) < 0) {
-		usb_disconnect(usbdev);
+		usbdev->alive = 0; // closed when it is reaped, as in rx_callback
 		return;
 	}
 
@@ -323,8 +336,7 @@ static void get_serial_callback(struct libusb_transfer *transfer)
 	if (rx_loops == NUM_RX_LOOPS) {
 		usbmuxd_log(LL_FATAL, "Failed to start any RX loop for device %d-%d",
 					usbdev->bus, usbdev->address);
-		device_remove(usbdev);
-		usb_disconnect(usbdev);
+		usbdev->alive = 0; // removed and closed when it is reaped
 		return;
 	} else if (rx_loops > 0) {
 		usbmuxd_log(LL_WARNING, "Failed to start all %d RX loops. Going on with %d loops. "
@@ -342,9 +354,10 @@ static void get_langid_callback(struct libusb_transfer *transfer)
 
 	transfer->flags |= LIBUSB_TRANSFER_FREE_BUFFER;
 
-	if(transfer->status != LIBUSB_TRANSFER_COMPLETED) {
+	if(transfer->status != LIBUSB_TRANSFER_COMPLETED || !usbdev->alive) {
 		 usbmuxd_log(LL_ERROR, "Failed to request lang ID for device %d-%d (%i)", usbdev->bus,
 				 usbdev->address, transfer->status);
+		 collection_remove(&usbdev->ctrl_xfers, transfer);
 		 libusb_free_transfer(transfer);
 		 return;
 	}
@@ -361,11 +374,12 @@ static void get_langid_callback(struct libusb_transfer *transfer)
 
 	if((res = libusb_submit_transfer(transfer)) < 0) {
 		usbmuxd_log(LL_ERROR, "Could not request transfer for device %d-%d: %s", usbdev->bus, usbdev->address, libusb_error_name(res));
+		collection_remove(&usbdev->ctrl_xfers, transfer);
 		libusb_free_transfer(transfer);
 	}
 }
 
-static int submit_vendor_specific(struct libusb_device_handle *handle, struct mode_context *context, libusb_transfer_cb_fn callback) 
+static int submit_vendor_specific(struct usb_device *usbdev, struct libusb_device_handle *handle, struct mode_context *context, libusb_transfer_cb_fn callback) 
 {
 	struct libusb_transfer* ctrl_transfer = libusb_alloc_transfer(0);
 	int ret = 0; 
@@ -377,6 +391,12 @@ static int submit_vendor_specific(struct libusb_device_handle *handle, struct mo
 	libusb_fill_control_transfer(ctrl_transfer, handle, buffer, callback, context, context->timeout);
 	
 	ret = libusb_submit_transfer(ctrl_transfer);
+	if (ret < 0) {
+		free(buffer);
+		libusb_free_transfer(ctrl_transfer);
+	} else {
+		collection_add(&usbdev->ctrl_xfers, ctrl_transfer);
+	}
 	return ret;
 }
 
@@ -431,6 +451,8 @@ static int guess_mode(struct libusb_device* dev, struct usb_device *usbdev)
 
 	// Require both usbmux and one of the other interfaces to determine this is a valid configuration
 	for(j = 0 ; j < config->bNumInterfaces ; j++) {
+		if(config->interface[j].num_altsetting < 1)
+			continue;
 		const struct libusb_interface_descriptor *intf = &config->interface[j].altsetting[0];
 		if(intf->bInterfaceClass == INTERFACE_CLASS &&
 		   intf->bInterfaceSubClass == 42 &&
@@ -487,6 +509,8 @@ static int set_valid_configuration(struct libusb_device* dev, struct usb_device 
 			continue;
 		}
 		for(k = 0 ; k < config->bNumInterfaces ; k++) {
+			if(config->interface[k].num_altsetting < 1)
+				continue;
 			intf = &config->interface[k].altsetting[0];
 			if(intf->bInterfaceClass == INTERFACE_CLASS || 
 			   intf->bInterfaceSubClass == INTERFACE_SUBCLASS || 
@@ -528,6 +552,8 @@ static int set_valid_configuration(struct libusb_device* dev, struct usb_device 
 		if(current_config == 0 || config->bConfigurationValue != current_config) {
 			usbmuxd_log(LL_NOTICE, "Changing configuration of device %i-%i: %i -> %i", bus, address, current_config, config->bConfigurationValue);
 			for(k=0 ; k < config->bNumInterfaces ; k++) {
+				if(config->interface[k].num_altsetting < 1)
+					continue;
 				const struct libusb_interface_descriptor *intf1 = &config->interface[k].altsetting[0];
 				if((res = libusb_kernel_driver_active(handle, intf1->bInterfaceNumber)) < 0) {
 					usbmuxd_log(LL_NOTICE, "Could not check kernel ownership of interface %d for device %d-%d: %s", intf1->bInterfaceNumber, bus, address, libusb_error_name(res));
@@ -653,6 +679,7 @@ static void device_complete_initialization(struct mode_context *context, struct 
 		usbdev->alive = 0;
 		return;	
 	}
+	collection_add(&usbdev->ctrl_xfers, transfer);
 }
 
 static void switch_mode_cb(struct libusb_transfer* transfer) 
@@ -662,8 +689,13 @@ static void switch_mode_cb(struct libusb_transfer* transfer)
 	struct usb_device *dev = find_device(context->bus, context->address);
 	if(!dev) {
 		usbmuxd_log(LL_WARNING, "Device %d-%d is missing from device list", context->bus, context->address);
+	} else {
+		collection_remove(&dev->ctrl_xfers, transfer);
 	}
-	if(transfer->status != LIBUSB_TRANSFER_COMPLETED) {
+	if(!dev || !dev->alive) {
+		// it has left: nothing to complete
+	}
+	else if(transfer->status != LIBUSB_TRANSFER_COMPLETED) {
 		usbmuxd_log(LL_ERROR, "Failed to request mode switch for device %i-%i (%i). Completing initialization in current mode", 
 			context->bus, context->address, transfer->status);
 		device_complete_initialization(context, transfer->dev_handle);
@@ -690,6 +722,13 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 	if(!dev) {
 		usbmuxd_log(LL_ERROR, "Device %d-%d is missing from device list, aborting mode switch", context->bus, context->address);
 		free(context);
+		free(transfer->buffer);
+		return;
+	}
+	collection_remove(&dev->ctrl_xfers, transfer);
+	if(!dev->alive) {
+		free(context);
+		free(transfer->buffer);
 		return;
 	}
 
@@ -698,6 +737,7 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 			context->bus, context->address, transfer->status);
 		device_complete_initialization(context, transfer->dev_handle);
 		free(context);
+		free(transfer->buffer);
 		return;
 	}
 
@@ -719,7 +759,7 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 		context->wIndex = desired_mode;
 		context->wLength = 1;
 
-		if((res = submit_vendor_specific(transfer->dev_handle, context, switch_mode_cb)) != 0) {
+		if((res = submit_vendor_specific(dev, transfer->dev_handle, context, switch_mode_cb)) != 0) {
 			usbmuxd_log(LL_WARNING, "Could not request to switch mode %i for device %i-%i (%i)", context->wIndex, context->bus, context->address, res);
 			dev->alive = 0;
 			free(context);
@@ -782,6 +822,7 @@ static int usb_device_add(libusb_device* dev)
 
 	collection_init(&usbdev->tx_xfers);
 	collection_init(&usbdev->rx_xfers);
+	collection_init(&usbdev->ctrl_xfers);
 
 	collection_add(&device_list, usbdev);
 
@@ -801,8 +842,9 @@ static int usb_device_add(libusb_device* dev)
 	context->wLength = 4;
 	context->timeout = 1000;
 
-	if(submit_vendor_specific(handle, context, get_mode_cb) != 0) {
+	if(submit_vendor_specific(usbdev, handle, context, get_mode_cb) != 0) {
 		usbmuxd_log(LL_WARNING, "Could not request current mode from device %d-%d", bus, address);
+		free(context);
 		// Schedule device for close and cleanup
 		usbdev->alive = 0;
 		return -1;

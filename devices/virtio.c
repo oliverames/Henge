@@ -174,10 +174,20 @@ void hv_virtio_config_changed(HvVirtio *v) {
 
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     HvVirtq *q = &v->q[qi];
+    /* The alignment the specification asks for. The atomic loads below need avail's. */
+    if ((q->desc & 15) || (q->avail & 1) || (q->used & 3)) return 0;
     uint16_t *avail = hv_phys_ptr(v->m, q->avail, 4 + 2u * q->size);
     if (!avail) return 0; /* not set up: nothing taken (-1 means an element was taken but is broken) */
     uint16_t idx = __atomic_load_n(&avail[1], __ATOMIC_ACQUIRE);
-    if (q->last_avail == idx) return 0;
+    uint16_t ahead = (uint16_t)(idx - q->last_avail);
+    if (!ahead) return 0;
+    if (ahead > q->size) { /* more than the ring holds: not an index the driver counted */
+        static int said;
+        if (said++ < 10)
+            fprintf(stderr, "virtio %04x q%d: avail index %u is %u ahead in a ring of %u; ignored\n",
+                    v->pci.config[2] | v->pci.config[3] << 8, qi, idx, ahead, q->size);
+        return 0;
+    }
     /* The guest writes the ring entry (and the descriptors) before the index,
        from another core: the acquire above keeps these reads after it, or a
        stale entry (the driver fills unused ones with 0xffff) comes back. */

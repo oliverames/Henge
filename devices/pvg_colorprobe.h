@@ -156,10 +156,12 @@ static const char *cp_sum_match(uint32_t s32, uint32_t s8, uint32_t sf) {
 /* Read the table at t four ways and compare it with the usual curves. */
 static void cp_gamma_analyze(const uint8_t *t, const char *why, unsigned seq, const char *where) {
     char hex[200] = "";
+    uint8_t head[24] = {0}; /* the six words shown; a shorter table has zeros after it */
+    memcpy(head, t, cp.g_len < sizeof head ? (size_t)cp.g_len : sizeof head);
     for (int i = 0; i < 32 && (uint64_t)i < cp.g_len; i++) snprintf(hex + strlen(hex), sizeof hex - strlen(hex), "%02x", t[i]);
     cp_log("gamma_raw", "why=%s seq=%u where=%s first32=%s as_f32=[%.5f %.5f %.5f %.5f %.5f %.5f] as_u16n=[%.5f %.5f %.5f %.5f %.5f %.5f]", why, seq, where, hex,
-           cp_f32(t, 0), cp_f32(t, 1), cp_f32(t, 2), cp_f32(t, 3), cp_f32(t, 4), cp_f32(t, 5),
-           cp_u16n(t, 0), cp_u16n(t, 1), cp_u16n(t, 2), cp_u16n(t, 3), cp_u16n(t, 4), cp_u16n(t, 5));
+           cp_f32(head, 0), cp_f32(head, 1), cp_f32(head, 2), cp_f32(head, 3), cp_f32(head, 4), cp_f32(head, 5),
+           cp_u16n(head, 0), cp_u16n(head, 1), cp_u16n(head, 2), cp_u16n(head, 3), cp_u16n(head, 4), cp_u16n(head, 5));
     static const CpFmt fmts[] = {{"f32", 4, cp_f32}, {"u32n", 4, cp_u32n}, {"f16", 2, cp_f16}, {"u16n", 2, cp_u16n}};
     for (unsigned k = 0; k < 4; k++) {
         const CpFmt *f = &fmts[k];
@@ -213,8 +215,8 @@ static const uint8_t *cp_gamma_ptr(HvObject *s, const char **base_name, const ch
     const char *names[2] = {"first", "mapping"};
     const uint8_t *fallback = NULL;
     for (int b = 0; b < 2; b++) {
+        if (!in_range(bases[b], 0, s->length) || !in_range(cp.g_off, cp.g_len, s->length - bases[b])) continue;
         uint64_t at = bases[b] + cp.g_off;
-        if (at + cp.g_len > s->length) continue;
         const uint8_t *p = s->mapped + at;
         uint32_t s32, s8, sf;
         cp_sums(p, &s32, &s8, &sf);
@@ -349,7 +351,7 @@ static void cp_metrics(HvReplay *r) {
     if (cp.metric_t && dt < cp.metrics_every) return;
     uint64_t mapping = r->on_screen;
     HvObject *s = mapping ? r->surfaces[@(mapping)] : nil;
-    if (!s || !s->mapped) return;
+    if (!s || !surface_fits(s)) return;
     uint32_t w = s->surface_w, h = s->surface_h;
     BOOL half = s->fourcc == 'RGhA';
     int mode = hv_half_mode_get();
@@ -461,7 +463,7 @@ static void cp_capture(HvReplay *r, const char *why) {
     if (cp.captures >= cp.max) { cp_log("capture_skipped", "why=%s reason=limit_reached max=%u", why, cp.max); return; }
     uint64_t mapping = r->on_screen;
     HvObject *s = mapping ? r->surfaces[@(mapping)] : nil;
-    if (!s || !s->mapped) { cp_log("capture_skipped", "why=%s reason=nothing_on_screen_yet", why); return; }
+    if (!s || !surface_fits(s)) { cp_log("capture_skipped", "why=%s reason=nothing_on_screen_yet", why); return; }
     unsigned seq = ++cp.captures;
     uint32_t w = s->surface_w, h = s->surface_h;
     BOOL half = s->fourcc == 'RGhA';

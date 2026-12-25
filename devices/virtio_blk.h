@@ -21,6 +21,8 @@ typedef struct HvVblkReq {
     HvVirtqElem e;
     int q;
     uint32_t written;
+    uint32_t type;       /* from its header, read once */
+    uint64_t bytes;      /* in all its buffers, and the disk's for a discard or write-zeroes */
     int done;            /* a worker finished it (CPU thread pushes it) */
     int pushed;          /* in the used ring (the slot is free once all before it are too) */
 } HvVblkReq;
@@ -39,6 +41,8 @@ typedef struct HvVirtioBlk {
     int fence;           /* a flush or barrier waits for everything before it: nothing else is taken meanwhile */
     pthread_cond_t done_cv;
     uint32_t published;  /* CPU thread: completions pushed to the used ring */
+    uint64_t queued_bytes; /* CPU thread: in the requests submitted and not yet pushed */
+    int look;            /* CPU thread: requests may be waiting that no notify will come for (after a pause) */
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_t worker[HV_VBLK_WORKERS];

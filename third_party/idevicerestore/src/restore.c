@@ -1216,15 +1216,28 @@ int restore_send_root_ticket(struct idevicerestore_client_t* client, plist_t mes
 }
 
 typedef struct {
-	int length;
+	size_t length;
 	char* content;
 } query_response;
+
+/* HengeVM: the device chooses what is fetched, and the answer is held in memory. It asks for keys and small files;
+   images come from the IPSW. */
+#define MAX_QUERY_RESPONSE_LENGTH (64 << 20)
 
 static size_t _curl_write_callback(char* data, size_t size, size_t nmemb, query_response* response)
 {
 	size_t total = size * nmemb;
 	if (total != 0) {
-		response->content = realloc(response->content, response->length + total + 1);
+		if (total > MAX_QUERY_RESPONSE_LENGTH - response->length) {
+			logger(LL_ERROR, "Response is too large\n");
+			return 0;
+		}
+		char* content = realloc(response->content, response->length + total + 1);
+		if (!content) {
+			logger(LL_ERROR, "Out of memory\n");
+			return 0;
+		}
+		response->content = content;
 		memcpy(response->content + response->length, data, total);
 		response->content[response->length + total] = '\0';
 		response->length += total;
@@ -1260,6 +1273,23 @@ static size_t _curl_header_callback(char* buffer, size_t size, size_t nitems, vo
 	free(key);
 	free(val);
 	return len;
+}
+
+static int _curl_xferinfo_callback(void* userdata, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
+{
+	struct idevicerestore_client_t* client = (struct idevicerestore_client_t*)userdata;
+	return (client->flags & FLAG_QUIT) || __atomic_load_n(&client->restore->stopping, __ATOMIC_ACQUIRE);
+}
+
+/* HengeVM: for a request whose URL the device chooses: public hosts only, and it ends with the restore. */
+static void _curl_restrict(struct idevicerestore_client_t* client, CURL* handle)
+{
+#ifdef HENGE_CURL_H
+	curl_easy_setopt(handle, CURLOPT_HENGE_PUBLIC_ONLY, 1L);
+#endif
+	curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, _curl_xferinfo_callback);
+	curl_easy_setopt(handle, CURLOPT_XFERINFODATA, client);
+	curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
 }
 
 int restore_send_url_asset(struct idevicerestore_client_t* client, plist_t message)
@@ -1313,11 +1343,20 @@ int restore_send_url_asset(struct idevicerestore_client_t* client, plist_t messa
 		curl_easy_setopt(handle, CURLOPT_VERBOSE, 1L);
 	}
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1);
+	_curl_restrict(client, handle);
 	curl_easy_setopt(handle, CURLOPT_URL, request_url);
-	curl_easy_perform(handle);
+	CURLcode curl_err = curl_easy_perform(handle);
 
 	long http_response = 0;
-	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_response);
+	if (curl_err == CURLE_OK) {
+		curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_response);
+	} else {
+		/* answer without a response, not with a part of one */
+		logger(LL_ERROR, "%s: Request failed: %s\n", __func__, curl_easy_strerror(curl_err));
+		response->length = 0;
+		plist_free(response_headers);
+		response_headers = plist_new_dict();
+	}
 
 	curl_easy_cleanup(handle);
 
@@ -1327,16 +1366,19 @@ int restore_send_url_asset(struct idevicerestore_client_t* client, plist_t messa
 	plist_dict_set_item(dict, "ResponseHeaders", response_headers);
 	plist_dict_set_item(dict, "ResponseStatus", plist_new_uint(http_response));
 
+	free(response->content);
 	free(response);
 
 	restore_service_client_t service = _restore_get_service_client_for_data_request(client, message);
 	if (!service) {
 		logger(LL_ERROR, "%s: Unable to connect to service client\n", __func__);
+		plist_free(dict);
 		return -1;
 	}
 
 	_restore_service_send(service, dict, PLIST_FORMAT_BINARY);
 	_restore_service_free(service);
+	plist_free(dict);
 
 	return 0;
 }
@@ -1424,12 +1466,21 @@ int restore_send_streamed_image_decryption_key(struct idevicerestore_client_t* c
 		curl_easy_setopt(handle, CURLOPT_VERBOSE, 1L);
 	}
 	curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 1);
+	_curl_restrict(client, handle);
 	curl_easy_setopt(handle, CURLOPT_URL, request_url);
-	curl_easy_perform(handle);
+	CURLcode curl_err = curl_easy_perform(handle);
 	curl_slist_free_all(header);
 
 	long http_response = 0;
-	curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_response);
+	if (curl_err == CURLE_OK) {
+		curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_response);
+	} else {
+		/* answer without a response, not with a part of one */
+		logger(LL_ERROR, "%s: Request failed: %s\n", __func__, curl_easy_strerror(curl_err));
+		response->length = 0;
+		plist_free(response_headers);
+		response_headers = plist_new_dict();
+	}
 
 	curl_easy_cleanup(handle);
 
@@ -1439,16 +1490,19 @@ int restore_send_streamed_image_decryption_key(struct idevicerestore_client_t* c
 	plist_dict_set_item(dict, "ResponseHeaders", response_headers);
 	plist_dict_set_item(dict, "ResponseStatus", plist_new_uint(http_response));
 
+	free(response->content);
 	free(response);
 
 	restore_service_client_t service = _restore_get_service_client_for_data_request(client, message);
 	if (!service) {
 		logger(LL_ERROR, "%s: Unable to connect to service client\n", __func__);
+		plist_free(dict);
 		return -1;
 	}
 
 	_restore_service_send(service, dict, PLIST_FORMAT_BINARY);
 	_restore_service_free(service);
+	plist_free(dict);
 
 	return 0;
 }
@@ -5113,9 +5167,16 @@ logger(LL_DEBUG, "%s: type = %s\n", __func__, type);
 	return 0;
 }
 
+/* HengeVM: the threads use the client, so all are joined before it is freed. The device chooses how many requests
+   it makes; past this number they are handled one at a time. */
+#define MAX_ASYNC_REQUESTS 8
+
 struct _restore_async_args {
 	struct idevicerestore_client_t* client;
 	plist_t message;
+	THREAD_T thread;
+	int in_use; /* main loop only */
+	int done;
 };
 
 static void* _restore_handle_async_data_request(void* args)
@@ -5123,7 +5184,6 @@ static void* _restore_handle_async_data_request(void* args)
 	struct _restore_async_args* async_args = (struct _restore_async_args*)args;
 	struct idevicerestore_client_t* client = async_args->client;
 	plist_t message = async_args->message;
-	free(async_args);
 
 	int err = restore_handle_data_request_msg(client, message);
 	if (err < 0) {
@@ -5132,7 +5192,26 @@ static void* _restore_handle_async_data_request(void* args)
 	}
 
 	plist_free(message);
+	__atomic_store_n(&async_args->done, 1, __ATOMIC_RELEASE);
 	return NULL;
+}
+
+/* Join the threads that are done, or with all set, every one. Returns a free slot, if there is one. */
+static struct _restore_async_args* _restore_join_async_requests(struct _restore_async_args* requests, int all)
+{
+	struct _restore_async_args* unused = NULL;
+	int i;
+	for (i = 0; i < MAX_ASYNC_REQUESTS; i++) {
+		if (requests[i].in_use && (all || __atomic_load_n(&requests[i].done, __ATOMIC_ACQUIRE))) {
+			thread_join(requests[i].thread);
+			thread_free(requests[i].thread);
+			requests[i].in_use = 0;
+		}
+		if (!requests[i].in_use && !unused) {
+			unused = &requests[i];
+		}
+	}
+	return unused;
 }
 
 static int restore_handle_restored_crash(struct idevicerestore_client_t* client, plist_t message)
@@ -5501,6 +5580,12 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 			restore = client->restore->client;
 			continue;
 		}
+		if (!client->restore->client) {
+			/* not reconnected: device and restore were freed */
+			logger(LL_ERROR, "Lost the connection to the device\n");
+			restore_client_free(client);
+			return -1;
+		}
 		break;
 	}
 #else
@@ -5689,11 +5774,17 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	if (restore_error != RESTORE_E_SUCCESS) {
 		logger(LL_ERROR, "Unable to start the restore process\n");
 		plist_free(opts);
+#ifdef HAVE_REVERSE_PROXY
+		reverse_proxy_client_free(rproxy); /* its threads use the device */
+#endif
 		restore_client_free(client);
 		return -1;
 	}
 	plist_free(opts);
 	idevicerestore_progress(client, RESTORE_STEP_PREPARE, 1.0);
+
+	struct _restore_async_args async_requests[MAX_ASYNC_REQUESTS];
+	memset(async_requests, '\0', sizeof(async_requests));
 
 	// this is the restore process loop, it reads each message in from
 	// restored and passes that data on to it's specific handler
@@ -5748,19 +5839,26 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 
 		// async data request message
 		else if (!strcmp(type, "AsyncDataRequestMsg")) {
-			THREAD_T t = THREAD_T_NULL;
-			struct _restore_async_args* args = (struct _restore_async_args*)malloc(sizeof(struct _restore_async_args));
-			args->client = client;
-			args->message = plist_copy(message);
-			if (thread_new(&t, _restore_handle_async_data_request, args) < 0) {
-				free(args);
-				logger(LL_ERROR, "Failed to start async data request handler thread!\n");
-				err = -1;
-				if (client->flags & FLAG_IGNORE_ERRORS) {
-					client->flags &= ~FLAG_IGNORE_ERRORS;
-				}
+			/* HengeVM: only URLAsset is offered as async (see SupportedAsyncDataTypes). The other handlers, and an
+			   answer without a port of its own, share state with this loop, so they run in it. */
+			struct _restore_async_args* args = _restore_join_async_requests(async_requests, 0);
+			const char* data_type = plist_get_string_ptr(plist_dict_get_item(message, "DataType"), NULL);
+			if (!args || !data_type || strcmp(data_type, "URLAsset") || !plist_dict_get_item(message, "DataPort")) {
+				err = restore_handle_data_request_msg(client, message);
 			} else {
-				thread_detach(t);
+				args->client = client;
+				args->message = plist_copy(message);
+				args->done = 0;
+				if (thread_new(&args->thread, _restore_handle_async_data_request, args) != 0) {
+					plist_free(args->message);
+					logger(LL_ERROR, "Failed to start async data request handler thread!\n");
+					err = -1;
+					if (client->flags & FLAG_IGNORE_ERRORS) {
+						client->flags &= ~FLAG_IGNORE_ERRORS;
+					}
+				} else {
+					args->in_use = 1;
+				}
 			}
 		}
 
@@ -5876,6 +5974,9 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
 	if (client->async_err != 0) {
 		err = client->async_err;
 	}
+	/* what is still being fetched has no reader left */
+	__atomic_store_n(&client->restore->stopping, 1, __ATOMIC_RELEASE);
+	_restore_join_async_requests(async_requests, 1);
 
 #ifdef HAVE_REVERSE_PROXY
 	reverse_proxy_client_free(rproxy);

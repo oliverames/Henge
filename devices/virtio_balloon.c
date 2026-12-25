@@ -87,8 +87,8 @@ static void notify(HvVirtio *v, int q) {
     HvVirtioBalloon *b = v->dev;
     if (q != INFLATEQ && q != DEFLATEQ) return;
     static HvVirtqElem e;
-    int any = 0, r;
-    while ((r = hv_virtq_pop(v, q, &e)) > 0) {
+    int any = 0;
+    for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
         handle(b, &e, q == INFLATEQ);
         hv_virtq_push(v, q, &e, 0);
         any = 1;

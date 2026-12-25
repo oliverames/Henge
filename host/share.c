@@ -7,6 +7,9 @@
    /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-agent.m)
    waits for the device's clipboard and sends the guest's, and what it takes to install that helper.
 
+   Requests reach only what is in the folder. A symbolic link in it works as long as it leads somewhere inside; one
+   that leads out can be renamed or deleted, but not followed.
+
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
 
@@ -17,6 +20,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <removefile.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +37,17 @@
 #define HEAD_MAX (32 * 1024)
 #define SMALL_BODY_MAX (16 * 1024 * 1024) /* a clipboard, or a request's XML */
 #define TEMP_PREFIX ".henge-put-"
+#define LISTING_PIECE (256 * 1024) /* a longer listing goes out in chunks of this */
+/* Folders within folders in one COPY, which a mounted folder does not use (macOS reads and writes instead). Each level
+   holds two descriptors, of the 256 an app has. */
+#define COPY_DEPTH 32
+
+/* At once: well above what macOS uses, a few for the mounted folder and two for the helper. */
+#define CONNS_MAX 32
+/* With every place taken, a connection that has waited this long for the guest makes room for a new one. */
+#ifndef HV_SHARE_QUIET_SECONDS
+#define HV_SHARE_QUIET_SECONDS 60
+#endif
 
 static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
@@ -76,6 +91,7 @@ typedef struct Conn {
     int fd;
     char buf[64 * 1024]; /* read ahead */
     size_t at, have;
+    _Atomic uint64_t waiting; /* since when it has waited for the guest, or 0 */
 } Conn;
 
 typedef struct Request {
@@ -86,22 +102,93 @@ typedef struct Request {
     char destination[PATH_MAX]; /* decoded path */
     char if_header[256];
     long long length;
-    int chunked, expect_continue, close, overwrite, depth;
+    int chunked, expect_continue, close, http10, overwrite, depth;
     long long range_from, range_to; /* -1: none */
     long chunk_left;
     int body_done;
 } Request;
 
+static pthread_mutex_t conns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t conns_cond = PTHREAD_COND_INITIALIZER; /* a place is free, or the clipboard body is done */
+static Conn *conns[CONNS_MAX];
+static Conn *clip_conn; /* the one sending a clipboard: a body kept in memory, so one at a time */
+
+static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static int conn_place(Conn *c) {
+    for (int i = 0; i < CONNS_MAX; i++)
+        if (!conns[i]) {
+            conns[i] = c;
+            return 0;
+        }
+    return -1;
+}
+
+/* Gives a connection one of the places, or returns -1. */
+static int conn_enter(Conn *c) {
+    pthread_mutex_lock(&conns_mu);
+    int rc = conn_place(c);
+    if (rc != 0) {
+        Conn *quiet = NULL;
+        uint64_t since = 0, now = uptime_ns();
+        for (int i = 0; i < CONNS_MAX; i++) {
+            uint64_t w = conns[i]->waiting;
+            if (w && (!quiet || w < since)) quiet = conns[i], since = w;
+        }
+        if (quiet && now > since && now - since >= HV_SHARE_QUIET_SECONDS * 1000000000ull) {
+            shutdown(quiet->fd, SHUT_RDWR);
+            struct timespec second = {.tv_sec = 1};
+            while ((rc = conn_place(c)) != 0 && pthread_cond_timedwait_relative_np(&conns_cond, &conns_mu, &second) == 0) {}
+        }
+    }
+    pthread_mutex_unlock(&conns_mu);
+    return rc;
+}
+
+static void conn_leave(Conn *c) {
+    pthread_mutex_lock(&conns_mu);
+    for (int i = 0; i < CONNS_MAX; i++)
+        if (conns[i] == c) conns[i] = NULL;
+    close(c->fd); /* under the lock: nobody shuts down a number that is someone else's by now */
+    pthread_cond_broadcast(&conns_cond);
+    pthread_mutex_unlock(&conns_mu);
+}
+
+/* The newest clipboard is the one that counts: one still arriving on another connection ends. */
+static void clip_enter(Conn *c) {
+    pthread_mutex_lock(&conns_mu);
+    while (clip_conn) {
+        shutdown(clip_conn->fd, SHUT_RDWR);
+        pthread_cond_wait(&conns_cond, &conns_mu);
+    }
+    clip_conn = c;
+    pthread_mutex_unlock(&conns_mu);
+}
+
+static void clip_leave(void) {
+    pthread_mutex_lock(&conns_mu);
+    clip_conn = NULL;
+    pthread_cond_broadcast(&conns_cond);
+    pthread_mutex_unlock(&conns_mu);
+}
+
 /* A growing string for XML. */
 typedef struct Text {
     char *s;
     size_t len, cap;
+    int failed; /* out of memory: what it has is not whole */
 } Text;
 
 static void add(Text *t, const char *s, size_t n) {
+    if (t->failed) return;
     if (t->len + n + 1 > t->cap) {
-        t->cap = (t->len + n + 1) * 2;
-        t->s = realloc(t->s, t->cap);
+        size_t cap = (t->len + n + 1) * 2;
+        char *grown = realloc(t->s, cap);
+        if (!grown) {
+            t->failed = 1;
+            return;
+        }
+        t->s = grown, t->cap = cap;
     }
     memcpy(t->s + t->len, s, n);
     t->len += n;
@@ -111,7 +198,6 @@ static void add(Text *t, const char *s, size_t n) {
 static void adds(Text *t, const char *s) { add(t, s, strlen(s)); }
 
 static void addf(Text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-#include <stdarg.h>
 static void addf(Text *t, const char *fmt, ...) {
     char line[1024];
     va_list ap;
@@ -141,13 +227,16 @@ static void add_url(Text *t, const char *s) {
     }
 }
 
-static int send_all(int fd, const void *p, size_t n) {
-    const char *c = p;
+static int send_all(Conn *c, const void *p, size_t n) {
+    const char *at = p;
     while (n) {
-        ssize_t w = send(fd, c, n, 0);
-        if (w < 0 && errno == EINTR) continue;
+        c->waiting = uptime_ns();
+        ssize_t w = send(c->fd, at, n, 0);
+        int e = errno;
+        c->waiting = 0;
+        if (w < 0 && e == EINTR) continue;
         if (w <= 0) return -1;
-        c += w, n -= (size_t)w;
+        at += w, n -= (size_t)w;
     }
     return 0;
 }
@@ -160,8 +249,11 @@ static ssize_t conn_read(Conn *c, void *out, size_t n) {
         return (ssize_t)take;
     }
     for (;;) {
+        c->waiting = uptime_ns();
         ssize_t r = recv(c->fd, out, n, 0);
-        if (r < 0 && errno == EINTR) continue;
+        int e = errno;
+        c->waiting = 0;
+        if (r < 0 && e == EINTR) continue;
         return r;
     }
 }
@@ -219,7 +311,7 @@ static void body_ready(Conn *c, Request *r) {
     if (r->expect_continue) {
         r->expect_continue = 0;
         static const char go[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        send_all(c->fd, go, sizeof go - 1);
+        send_all(c, go, sizeof go - 1);
     }
 }
 
@@ -248,6 +340,10 @@ static char *body_small(Conn *c, Request *r, size_t *len) {
         add(&t, piece, (size_t)got);
     }
     add(&t, "", 0);
+    if (t.failed) {
+        free(t.s);
+        return NULL;
+    }
     *len = t.len;
     return t.s;
 }
@@ -256,8 +352,8 @@ static int respond(Conn *c, Request *r, int status, const char *reason, const ch
     char head[2048];
     int n = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\nServer: Henge\r\nContent-Length: %zu\r\n%s%s\r\n", status, reason, len,
                      headers ? headers : "", r->close ? "Connection: close\r\n" : "");
-    if (send_all(c->fd, head, (size_t)n) != 0) return -1;
-    return (body && len && strcmp(r->method, "HEAD") != 0) ? send_all(c->fd, body, len) : 0;
+    if (send_all(c, head, (size_t)n) != 0) return -1;
+    return (body && len && strcmp(r->method, "HEAD") != 0) ? send_all(c, body, len) : 0;
 }
 
 static int respond_empty(Conn *c, Request *r, int status, const char *reason) {
@@ -273,7 +369,8 @@ static int hex(int c) {
     return -1;
 }
 
-/* Percent-decodes a URL path, and refuses any that could leave the folder. */
+/* Percent-decodes a URL path, makes one name of each place ("//a" and "/./a" are "/a"), and refuses any path that
+   could leave the folder. */
 static int decode_path(const char *in, char *out, size_t cap) {
     size_t n = 0;
     for (const char *p = in; *p; p++) {
@@ -290,19 +387,226 @@ static int decode_path(const char *in, char *out, size_t cap) {
     }
     out[n] = 0;
     if (out[0] != '/') return -1;
-    for (const char *s = out; s; s = strchr(s + 1, '/')) {
+    char *to = out;
+    for (const char *s = out; s; ) {
         const char *part = s + 1, *end = strchr(part, '/');
         size_t len = end ? (size_t)(end - part) : strlen(part);
         if (len == 2 && part[0] == '.' && part[1] == '.') return -1;
+        if (len && !(len == 1 && part[0] == '.')) {
+            *to++ = '/';
+            memmove(to, part, len);
+            to += len;
+            if (end && !end[1]) *to++ = '/'; /* a folder's trailing slash stays */
+        }
+        s = end;
     }
+    if (to == out) *to++ = '/';
+    *to = 0;
     return 0;
 }
 
-static int local_path(const char *path, char *out, size_t cap) {
-    int n = snprintf(out, cap, "%s%s", root, path);
-    if (n < 0 || (size_t)n >= cap) return -1;
-    while (n > 1 && out[n - 1] == '/') out[--n] = 0;
+#define DIR_FLAGS (O_SEARCH | O_CLOEXEC)
+
+/* Where a path (from the folder, without the leading slash) leads through its links, as a path without any: only if
+   that is inside the folder. */
+static int resolve_inside(const char *rel, char *out, size_t cap) {
+    char full[PATH_MAX], real[PATH_MAX];
+    if (snprintf(full, sizeof full, "%s/%s", root, rel) >= (int)sizeof full) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (!realpath(full, real)) return -1;
+    size_t n = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    if (strncmp(real, root, n) != 0 || (real[n] && real[n] != '/')) {
+        errno = EACCES;
+        return -1;
+    }
+    const char *in = real[n] ? real + n + 1 : "";
+    snprintf(out, cap, "%s", *in ? in : ".");
     return 0;
+}
+
+/* Opens something in the folder. The system refuses every link on the way (O_NOFOLLOW_ANY), so whatever changes
+   meanwhile, what this opens is inside. A link that leads inside is resolved first. */
+static int open_inside(const char *rel, int flags) {
+    char real[PATH_MAX];
+    int top = open(root, DIR_FLAGS);
+    if (top < 0) return -1;
+    int fd = openat(top, rel, flags | O_NOFOLLOW_ANY);
+    if (fd < 0 && errno == ELOOP && resolve_inside(rel, real, sizeof real) == 0) fd = openat(top, real, flags | O_NOFOLLOW_ANY);
+    int e = errno;
+    close(top);
+    errno = e;
+    return fd;
+}
+
+/* A name in an open directory of the folder: what every change is made through. */
+typedef struct Place {
+    int dir;
+    char name[PATH_MAX]; /* "." for the folder itself */
+} Place;
+
+/* 0 with the place, for close(p->dir), or -1 with errno. The name need not exist. With `follow`, a link there is
+   replaced by what it leads to; without, the place is the link itself. */
+static int find_place(const char *path, int follow, Place *p) {
+    char rel[PATH_MAX];
+    snprintf(rel, sizeof rel, "%s", path + (path[0] == '/'));
+    size_t n = strlen(rel);
+    if (n && rel[n - 1] == '/') rel[--n] = 0;
+    char *slash = strrchr(rel, '/');
+    snprintf(p->name, sizeof p->name, "%s", slash ? slash + 1 : n ? rel : ".");
+    if (slash) *slash = 0;
+    p->dir = open_inside(slash ? rel : ".", DIR_FLAGS);
+    if (p->dir < 0) return -1;
+    struct stat st;
+    if (!follow || fstatat(p->dir, p->name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISLNK(st.st_mode)) return 0;
+    close(p->dir);
+    if (slash) *slash = '/';
+    char real[PATH_MAX];
+    return resolve_inside(rel, real, sizeof real) == 0 ? find_place(real, 0, p) : -1;
+}
+
+static int place_stat(const Place *p, struct stat *st) { return fstatat(p->dir, p->name, st, AT_SYMLINK_NOFOLLOW); }
+
+/* A name no listing shows and no client knows. */
+static void temp_name(char out[64]) {
+    unsigned long long r[2];
+    arc4random_buf(r, sizeof r);
+    snprintf(out, 64, TEMP_PREFIX "%016llx%016llx", r[0], r[1]);
+}
+
+/* Gives something put aside its name back, without replacing what has that name by now: then it stays beside it, under
+   a name that listings show. */
+static void put_back(int dir, const char *aside, const char *name) {
+    struct stat st;
+    if (renameatx_np(dir, aside, dir, name, RENAME_EXCL) == 0) return;
+    /* exFAT and MS-DOS volumes can't rename that way. */
+    if ((errno == ENOTSUP || errno == EINVAL) && fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT &&
+        renameat(dir, aside, dir, name) == 0)
+        return;
+    char beside[PATH_MAX + 32];
+    uint32_t n = arc4random();
+    snprintf(beside, sizeof beside, "%s.old-%08x", name, n);
+    if (renameat(dir, aside, dir, beside) == 0) return;
+    snprintf(beside, sizeof beside, "old-%08x", n); /* that was too long for a name */
+    renameat(dir, aside, dir, beside);
+}
+
+/* Links are removed, not followed. A folder is first renamed to a temporary name, so nothing can be moved into it
+   while it is emptied. */
+static int remove_entry(int dir, const char *name) {
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlinkat(dir, name, 0);
+    char temp[64];
+    temp_name(temp);
+    if (renameat(dir, name, dir, temp) != 0) return -1;
+    if (removefileat(dir, temp, NULL, REMOVEFILE_RECURSIVE) == 0) return 0;
+    int e = errno;
+    put_back(dir, temp, name); /* what is left of it */
+    errno = e;
+    return -1;
+}
+
+static int same_file(const struct stat *a, const struct stat *b) { return a->st_dev == b->st_dev && a->st_ino == b->st_ino; }
+
+/* Is the open directory `dir` the folder `top`, or somewhere below it? */
+static int is_below(int dir, const struct stat *top) {
+    struct stat st, base, last = {0};
+    int fd = openat(dir, ".", DIR_FLAGS), below = 0;
+    if (stat(root, &base) != 0) base = (struct stat){0};
+    while (fd >= 0 && fstat(fd, &st) == 0) {
+        if ((below = same_file(&st, top)) || same_file(&st, &base) || same_file(&st, &last)) break;
+        last = st;
+        int up = openat(fd, "..", DIR_FLAGS);
+        close(fd);
+        fd = up;
+    }
+    if (fd >= 0) close(fd);
+    return below;
+}
+
+/* The file a link in a folder being copied leads to, open, if it is inside; or -1. */
+static __attribute__((noinline)) int open_linked_file(int dir, const char *name) {
+    char at[PATH_MAX], rel[PATH_MAX];
+    size_t n = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    if (fcntl(dir, F_GETPATH, at) != 0 || strncmp(at, root, n) != 0 || (at[n] && at[n] != '/')) return -1;
+    if (snprintf(rel, sizeof rel, "%s%s%s", at[n] ? at + n + 1 : "", at[n] && at[n + 1] ? "/" : "", name) >= (int)sizeof rel) return -1;
+    struct stat st;
+    Place p;
+    if (find_place(rel, 1, &p) != 0) return -1;
+    int fd = place_stat(&p, &st) == 0 && S_ISREG(st.st_mode) ? openat(p.dir, p.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    close(p.dir);
+    return fd;
+}
+
+static int copy_file(int from, int dir, const char *name) {
+    int to = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (to < 0) return -1;
+    int rc = fcopyfile(from, to, NULL, COPYFILE_ALL), e = errno;
+    close(to);
+    errno = e;
+    return rc;
+}
+
+static __attribute__((noinline)) int copy_link(int from, const char *name, int dir, const char *new_name) {
+    char target[PATH_MAX];
+    ssize_t n = readlinkat(from, name, target, sizeof target - 1);
+    if (n < 0) return -1;
+    target[n] = 0;
+    return symlinkat(target, dir, new_name);
+}
+
+/* Copies through open directories, never through a path. A link to a file inside the folder becomes a copy of the
+   file; any other link stays a link. The two above keep their path buffers off this one's stack, which is COPY_DEPTH deep.
+   EEXIST means that new_name itself was taken. */
+static int copy_entry(int from, const char *name, int dir, const char *new_name, int depth) {
+    struct stat st;
+    if (fstatat(from, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    int rc, e;
+    if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+        int fd = S_ISLNK(st.st_mode) ? open_linked_file(from, name) : openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return S_ISLNK(st.st_mode) ? copy_link(from, name, dir, new_name) : -1;
+        rc = copy_file(fd, dir, new_name), e = errno;
+        close(fd);
+        errno = e;
+        return rc;
+    }
+    if (!S_ISDIR(st.st_mode)) { /* a pipe or a socket: nothing to copy */
+        errno = ENOTSUP;
+        return depth ? 0 : -1;
+    }
+    if (depth >= COPY_DEPTH) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int in = openat(from, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return -1;
+    DIR *d = fdopendir(in);
+    if (!d) {
+        e = errno;
+        close(in);
+        errno = e;
+        return -1;
+    }
+    rc = mkdirat(dir, new_name, 0700);
+    int out = rc == 0 ? openat(dir, new_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (out < 0) rc = -1;
+    while (rc == 0) {
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) {
+            if (errno) rc = -1;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) rc = copy_entry(in, entry->d_name, out, entry->d_name, depth + 1);
+    }
+    if (rc == 0) rc = fcopyfile(in, out, NULL, COPYFILE_METADATA);
+    e = errno == EEXIST && out >= 0 ? EBUSY : errno;
+    if (out >= 0) close(out);
+    closedir(d);
+    errno = e;
+    return rc;
 }
 
 /* ---- the folder ---- */
@@ -340,32 +644,63 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
     adds(t, "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
 }
 
+/* Sends what there is of a long listing, so that memory does not grow with the folder. */
+static int listing_send(Conn *c, Request *r, Text *t, int *started) {
+    char line[256];
+    if (t->failed) return -1;
+    if (!*started) {
+        if (r->http10) r->close = 1; /* it has no chunks: the listing ends where the connection does */
+        int n = snprintf(line, sizeof line, "HTTP/1.1 207 Multi-Status\r\nServer: Henge\r\nContent-Type: application/xml; charset=utf-8\r\n%s%s\r\n",
+                         r->http10 ? "" : "Transfer-Encoding: chunked\r\n", r->close ? "Connection: close\r\n" : "");
+        if (send_all(c, line, (size_t)n) != 0) return -1;
+        *started = 1;
+    }
+    int n = snprintf(line, sizeof line, "%zx\r\n", t->len);
+    if ((!r->http10 && send_all(c, line, (size_t)n) != 0) || send_all(c, t->s, t->len) != 0 || (!r->http10 && send_all(c, "\r\n", 2) != 0)) return -1;
+    t->len = 0;
+    return 0;
+}
+
 static int do_propfind(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
-    char local[PATH_MAX];
+    Place p;
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (find_place(r->path, 1, &p) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (place_stat(&p, &st) != 0 || S_ISLNK(st.st_mode)) {
+        close(p.dir);
+        return respond_empty(c, r, 404, "Not Found");
+    }
+    int fd = S_ISDIR(st.st_mode) && r->depth != 0 ? openat(p.dir, p.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    close(p.dir);
     Text t = {0};
+    int started = 0, rc = 0;
     adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
     const char *slash = strrchr(r->path, '/');
     int is_root = strcmp(r->path, "/") == 0;
     add_entry(&t, r->path, is_root ? "Henge" : (slash && slash[1] ? slash + 1 : r->path), &st, is_root);
-    if (S_ISDIR(st.st_mode) && r->depth != 0) {
-        DIR *d = opendir(local);
+    if (fd >= 0) {
+        DIR *d = fdopendir(fd);
         struct dirent *e;
-        while (d && (e = readdir(d))) {
+        while (rc == 0 && d && (e = readdir(d))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strncmp(e->d_name, TEMP_PREFIX, strlen(TEMP_PREFIX))) continue;
-            char child[PATH_MAX], url[PATH_MAX];
+            char url[PATH_MAX];
             struct stat cs;
-            if (snprintf(child, sizeof child, "%s/%s", local, e->d_name) >= (int)sizeof child) continue;
             if (snprintf(url, sizeof url, "%s%s%s", r->path, r->path[strlen(r->path) - 1] == '/' ? "" : "/", e->d_name) >= (int)sizeof url) continue;
-            if (lstat(child, &cs) != 0 || !(S_ISREG(cs.st_mode) || S_ISDIR(cs.st_mode))) continue; /* no links out of the folder */
+            if (fstatat(fd, e->d_name, &cs, AT_SYMLINK_NOFOLLOW) != 0 || !(S_ISREG(cs.st_mode) || S_ISDIR(cs.st_mode))) continue; /* no links */
             add_entry(&t, url, e->d_name, &cs, 0);
+            if (t.len >= LISTING_PIECE) rc = listing_send(c, r, &t, &started);
         }
         if (d) closedir(d);
+        else close(fd);
     }
     adds(&t, "</D:multistatus>");
-    int rc = respond(c, r, 207, "Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", t.s, t.len);
+    if (t.failed) rc = -1;
+    if (rc == 0 && started) {
+        rc = listing_send(c, r, &t, &started);
+        if (rc == 0 && !r->http10) rc = send_all(c, "0\r\n\r\n", 5);
+    } else if (rc == 0) {
+        rc = respond(c, r, 207, "Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", t.s, t.len);
+    }
     free(t.s);
     return rc;
 }
@@ -383,10 +718,11 @@ static int do_proppatch(Conn *c, Request *r) {
 
 static int do_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
-    char local[PATH_MAX];
+    Place p;
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
-    int fd = open(local, O_RDONLY | O_NOFOLLOW);
+    if (find_place(r->path, 1, &p) != 0) return respond_empty(c, r, 404, "Not Found");
+    int fd = openat(p.dir, p.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(p.dir);
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
         return respond_empty(c, r, 404, "Not Found");
@@ -425,16 +761,17 @@ static int do_get(Conn *c, Request *r) {
                      (unsigned long long)st.st_mtimespec.tv_sec);
     if (partial) n += snprintf(head + n, sizeof head - (size_t)n, "Content-Range: bytes %lld-%lld/%lld\r\n", from, to, (long long)st.st_size);
     n += snprintf(head + n, sizeof head - (size_t)n, "%s\r\n", r->close ? "Connection: close\r\n" : "");
-    int rc = send_all(c->fd, head, (size_t)n);
+    int rc = send_all(c, head, (size_t)n);
     if (rc == 0 && strcmp(r->method, "HEAD") != 0) {
         static const size_t piece = 256 * 1024;
         char *buf = malloc(piece);
+        if (!buf) rc = -1;
         long long at = from, left = len;
         while (rc == 0 && left > 0) {
             ssize_t got = pread(fd, buf, (size_t)left < piece ? (size_t)left : piece, at);
             if (got <= 0) rc = -1;
             else {
-                rc = send_all(c->fd, buf, (size_t)got);
+                rc = send_all(c, buf, (size_t)got);
                 at += got, left -= got;
             }
         }
@@ -446,39 +783,40 @@ static int do_get(Conn *c, Request *r) {
 
 /* Into a temporary file beside it, then renamed, so a transfer cut short leaves the old file alone. */
 static int do_put(Conn *c, Request *r) {
-    char local[PATH_MAX], temp[PATH_MAX];
+    Place p;
+    char temp[64];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) {
-        body_discard(c, r);
-        return respond_empty(c, r, 403, "Forbidden");
+    if (find_place(r->path, 0, &p) != 0) {
+        int gone = errno == ENOENT;
+        if (body_discard(c, r) != 0) return -1;
+        return gone ? respond_empty(c, r, 409, "Conflict") : respond_empty(c, r, 403, "Forbidden");
     }
-    int existed = stat(local, &st) == 0;
-    if (existed && S_ISDIR(st.st_mode)) {
+    int existed = place_stat(&p, &st) == 0;
+    /* A link is replaced, unless it is to a folder: only that much is asked about where it leads. */
+    if (existed && (S_ISDIR(st.st_mode) || (S_ISLNK(st.st_mode) && fstatat(p.dir, p.name, &st, 0) == 0 && S_ISDIR(st.st_mode)))) {
+        close(p.dir);
         if (body_discard(c, r) != 0) return -1;
         return respond_empty(c, r, 405, "Method Not Allowed");
     }
-    char *slash = strrchr(local, '/');
-    size_t dir_len = (size_t)(slash - local);
-    if (snprintf(temp, sizeof temp, "%.*s/" TEMP_PREFIX "XXXXXX", (int)dir_len, local) >= (int)sizeof temp) {
-        body_discard(c, r);
-        return respond_empty(c, r, 414, "URI Too Long");
-    }
-    int fd = mkstemp(temp);
+    static const size_t piece = 256 * 1024;
+    char *buf = malloc(piece);
+    temp_name(temp);
+    int fd = buf ? openat(p.dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
     if (fd < 0) {
-        int gone = errno == ENOENT;
+        free(buf);
+        close(p.dir);
         if (body_discard(c, r) != 0) return -1;
-        return gone ? respond_empty(c, r, 409, "Conflict") : respond_empty(c, r, 507, "Insufficient Storage");
+        return respond_empty(c, r, 507, "Insufficient Storage");
     }
     fchmod(fd, 0644);
     body_ready(c, r);
-    static const size_t piece = 256 * 1024;
-    char *buf = malloc(piece);
     int full = 0;
     for (;;) {
         ssize_t got = body_read(c, r, buf, piece);
         if (got < 0) { /* the client went away: no response to give */
             close(fd);
-            unlink(temp);
+            unlinkat(p.dir, temp, 0);
+            close(p.dir);
             free(buf);
             return -1;
         }
@@ -497,52 +835,96 @@ static int do_put(Conn *c, Request *r) {
     }
     free(buf);
     close(fd);
-    if (full || rename(temp, local) != 0) {
-        unlink(temp);
+    if (!full && renameat(p.dir, temp, p.dir, p.name) != 0) full = 1;
+    if (full) unlinkat(p.dir, temp, 0);
+    close(p.dir);
+    if (full) {
         return respond_empty(c, r, 507, "Insufficient Storage");
     }
     return existed ? respond_empty(c, r, 204, "No Content") : respond_empty(c, r, 201, "Created");
 }
 
-static int remove_path(const char *local) {
-    struct stat st;
-    if (lstat(local, &st) != 0) return -1;
-    if (S_ISDIR(st.st_mode)) return removefile(local, NULL, REMOVEFILE_RECURSIVE);
-    return unlink(local);
-}
-
 static int do_delete(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
-    char local[PATH_MAX];
-    if (strcmp(r->path, "/") == 0 || local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
-    if (remove_path(local) != 0) return errno == ENOENT ? respond_empty(c, r, 404, "Not Found") : respond_empty(c, r, 403, "Forbidden");
+    Place p;
+    if (strcmp(r->path, "/") == 0) return respond_empty(c, r, 403, "Forbidden");
+    int rc = find_place(r->path, 0, &p), e = errno;
+    if (rc == 0) {
+        rc = remove_entry(p.dir, p.name), e = errno;
+        close(p.dir);
+    }
+    if (rc != 0) return e == ENOENT ? respond_empty(c, r, 404, "Not Found") : respond_empty(c, r, 403, "Forbidden");
     return respond_empty(c, r, 204, "No Content");
 }
 
 static int do_mkcol(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
-    char local[PATH_MAX];
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
-    if (mkdir(local, 0755) == 0) return respond_empty(c, r, 201, "Created");
-    if (errno == EEXIST) return respond_empty(c, r, 405, "Method Not Allowed");
-    if (errno == ENOENT) return respond_empty(c, r, 409, "Conflict");
+    Place p;
+    int rc, e;
+    if (strcmp(r->path, "/") == 0) {
+        rc = mkdir(root, 0755), e = errno; /* back, if the person deleted it */
+    } else if ((rc = find_place(r->path, 0, &p)) != 0) {
+        e = errno;
+    } else {
+        rc = mkdirat(p.dir, p.name, 0755), e = errno;
+        close(p.dir);
+    }
+    if (rc == 0) return respond_empty(c, r, 201, "Created");
+    if (e == EEXIST) return respond_empty(c, r, 405, "Method Not Allowed");
+    if (e == ENOENT) return respond_empty(c, r, 409, "Conflict");
     return respond_empty(c, r, 403, "Forbidden");
+}
+
+/* Returns the response's status. What was at `to` is put aside first and removed only once the new one is there. */
+static int move_copy(const Place *from, const Place *to, int move, int overwrite) {
+    struct stat a, b;
+    if (place_stat(from, &a) != 0) return 404;
+    int existed = place_stat(to, &b) == 0;
+    if (existed && !overwrite) return 412;
+    if (S_ISDIR(a.st_mode) && is_below(to->dir, &a)) return 403;
+    if (existed && S_ISDIR(b.st_mode) && is_below(from->dir, &b)) return 403;
+    int done = existed ? 204 : 201;
+    /* One name for two spellings of it ("Foo" and "foo"), and a file over a file: a rename does it by itself. Two
+       hard links to one file need the long way, because renaming one to the other does nothing. */
+    int simple = !existed || (same_file(&a, &b) ? S_ISDIR(a.st_mode) || a.st_nlink == 1 : !S_ISDIR(a.st_mode) && !S_ISDIR(b.st_mode));
+    if (move && simple) return renameat(from->dir, from->name, to->dir, to->name) == 0 ? done : errno == ENOENT ? 409 : 403;
+    char aside[64];
+    temp_name(aside);
+    if (existed) {
+        if (renameat(to->dir, to->name, to->dir, aside) != 0) return 403;
+        if (place_stat(from, &a) != 0) { /* the source went with it: they were one name */
+            put_back(to->dir, aside, to->name);
+            return move ? done : 403;
+        }
+    }
+    int rc = move ? renameat(from->dir, from->name, to->dir, to->name) : copy_entry(from->dir, from->name, to->dir, to->name, 0), e = errno;
+    if (rc != 0) {
+        if (!move && e != EEXIST) remove_entry(to->dir, to->name);
+        if (existed) put_back(to->dir, aside, to->name);
+        return e == ENOENT ? 409 : 403;
+    }
+    if (existed) remove_entry(to->dir, aside);
+    return done;
 }
 
 static int do_move_copy(Conn *c, Request *r, int move) {
     if (body_discard(c, r) != 0) return -1;
-    char from[PATH_MAX], to[PATH_MAX];
-    struct stat st;
-    if (!r->destination[0] || strcmp(r->path, "/") == 0 || local_path(r->path, from, sizeof from) != 0 ||
-        local_path(r->destination, to, sizeof to) != 0)
-        return respond_empty(c, r, 400, "Bad Request");
-    if (stat(from, &st) != 0) return respond_empty(c, r, 404, "Not Found");
-    int existed = stat(to, &st) == 0;
-    if (existed && !r->overwrite) return respond_empty(c, r, 412, "Precondition Failed");
-    if (existed && strcmp(from, to) != 0 && remove_path(to) != 0) return respond_empty(c, r, 403, "Forbidden");
-    int rc = move ? rename(from, to) : copyfile(from, to, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE);
-    if (rc != 0) return errno == ENOENT ? respond_empty(c, r, 409, "Conflict") : respond_empty(c, r, 403, "Forbidden");
-    return existed ? respond_empty(c, r, 204, "No Content") : respond_empty(c, r, 201, "Created");
+    if (!r->destination[0] || strcmp(r->path, "/") == 0 || strcmp(r->destination, "/") == 0) return respond_empty(c, r, 400, "Bad Request");
+    static pthread_mutex_t copy_mu = PTHREAD_MUTEX_INITIALIZER; /* one COPY at a time, for the descriptors it holds */
+    Place from, to;
+    if (find_place(r->path, !move, &from) != 0) return respond_empty(c, r, 404, "Not Found");
+    int status;
+    if (find_place(r->destination, 0, &to) != 0) {
+        status = errno == ENOENT ? 409 : 403;
+    } else {
+        if (!move) pthread_mutex_lock(&copy_mu);
+        status = move_copy(&from, &to, move, r->overwrite);
+        if (!move) pthread_mutex_unlock(&copy_mu);
+        close(to.dir);
+    }
+    close(from.dir);
+    return respond_empty(c, r, status, status == 201 ? "Created" : status == 204 ? "No Content" : status == 404 ? "Not Found" :
+                         status == 409 ? "Conflict" : status == 412 ? "Precondition Failed" : "Forbidden");
 }
 
 static int do_lock(Conn *c, Request *r) {
@@ -556,15 +938,19 @@ static int do_lock(Conn *c, Request *r) {
         snprintf(token, sizeof token, "opaquelocktoken:henge-%lx-%lx", (unsigned long)time(NULL), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
     }
     int status = 200;
-    char local[PATH_MAX];
+    Place p;
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
-    if (stat(local, &st) != 0) { /* locking a name that isn't there makes an empty file */
-        int fd = open(local, O_CREAT | O_WRONLY, 0644);
-        if (fd < 0) return respond_empty(c, r, 409, "Conflict");
+    if (find_place(r->path, 0, &p) != 0) return errno == ENOENT ? respond_empty(c, r, 409, "Conflict") : respond_empty(c, r, 403, "Forbidden");
+    if (place_stat(&p, &st) != 0) { /* locking a name that isn't there makes an empty file */
+        int fd = openat(p.dir, p.name, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            close(p.dir);
+            return respond_empty(c, r, 409, "Conflict");
+        }
         close(fd);
         status = 201;
     }
+    close(p.dir);
     Text t = {0};
     addf(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
              "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
@@ -697,7 +1083,9 @@ static int clipboard_get(Conn *c, Request *r) {
 
 static int clipboard_put(Conn *c, Request *r) {
     size_t len = 0;
+    clip_enter(c);
     char *text = body_small(c, r, &len);
+    clip_leave();
     if (!text) return -1;
     pthread_mutex_lock(&clip_mu);
     free(guest_clip);
@@ -755,6 +1143,7 @@ static int read_request(Conn *c, Request *r) {
     r->overwrite = 1;
     r->depth = 1;
     char *line = head, *eol = strstr(line, "\r\n");
+    if (!eol) return -1; /* a zero byte before the first line's end */
     *eol = 0;
     char version[16];
     if (sscanf(line, "%15s %32767s %15s", r->method, r->target, version) != 3) return -1;
@@ -769,7 +1158,7 @@ static int read_request(Conn *c, Request *r) {
         memmove(r->target, p ? p : "/", strlen(p ? p : "/") + 1);
     }
     if (decode_path(r->target, r->path, sizeof r->path) != 0) return -1;
-    if (!strcmp(version, "HTTP/1.0")) r->close = 1;
+    if (!strcmp(version, "HTTP/1.0")) r->close = r->http10 = 1;
     for (line = eol + 2; *line; line = eol + 2) {
         eol = strstr(line, "\r\n");
         if (!eol) break;
@@ -832,7 +1221,7 @@ static int handle(Conn *c, Request *r) {
 static void *connection(void *arg) {
     Conn *c = arg;
     Request *r = malloc(sizeof *r);
-    for (;;) {
+    while (r) {
         int got = read_request(c, r);
         if (got <= 0) {
             if (got < 0) {
@@ -846,7 +1235,7 @@ static void *connection(void *arg) {
         if (getenv("HV_SHARE_LOG")) fprintf(stderr, "share: %s %s\n", r->method, r->path);
         if (handle(c, r) != 0 || r->close) break;
     }
-    close(c->fd);
+    conn_leave(c);
     free(r);
     free(c);
     return NULL;
@@ -864,13 +1253,24 @@ static void *listener(void *arg) {
         int on = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
         Conn *c = calloc(1, sizeof *c);
+        if (!c) {
+            close(fd);
+            continue;
+        }
         c->fd = fd;
+        if (conn_enter(c) != 0) {
+            static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nServer: Henge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(fd, busy, sizeof busy - 1, MSG_DONTWAIT);
+            close(fd);
+            free(c);
+            continue;
+        }
         pthread_t t;
         pthread_attr_t a;
         pthread_attr_init(&a);
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&t, &a, connection, c) != 0) {
-            close(fd);
+            conn_leave(c);
             free(c);
         }
         pthread_attr_destroy(&a);

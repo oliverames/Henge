@@ -51,9 +51,10 @@ typedef struct {
 } UsbDesc;
 
 /* Walk a submitted chain; copy to (write) or from its buffers. */
-static uint32_t usb_xfer(HvBdif *b, uint64_t chain, int write, uint8_t *buf, uint32_t len, uint32_t *room) {
+static uint32_t usb_xfer(HvBdif *b, uint64_t chain, int write, uint8_t *buf, uint32_t len, uint64_t *room) {
     UsbDesc dsc[5];
-    uint32_t done = 0, total = 0;
+    uint32_t done = 0;
+    uint64_t total = 0;
     for (int i = 0; i < 5; i++) {
         if (hv_phys_read(b->m, chain + 16u * i, &dsc[i], 16) != 0) break;
         int dev_writes = (dsc[i].flags & 2) != 0;
@@ -80,7 +81,7 @@ static void usb_deliver(HvBdif *b) {
     if (!b->usb || !b->usb->rom_on || !q->pending || q->done) return;
     HvVusbMsg m;
     if (!hv_vusb_take_request(b->usb, &m)) return;
-    uint32_t room = 0;
+    uint64_t room = 0;
     usb_xfer(b, q->pending, 1, NULL, 0, &room);
     uint32_t payload = m.data ? m.len : 0;
     uint8_t *tmp = malloc(6 + payload);
@@ -89,7 +90,7 @@ static void usb_deliver(HvBdif *b) {
         tmp[4] = m.ep;
         tmp[5] = m.type;
         if (payload) memcpy(tmp + 6, m.data, payload);
-        if (room < 6 + payload) fprintf(stderr, "bdif usb: request ep %#x len %u does not fit a %u-byte buffer\n", m.ep, payload, room);
+        if (room < 6 + payload) fprintf(stderr, "bdif usb: request ep %#x len %u does not fit a %llu-byte buffer\n", m.ep, payload, (unsigned long long)room);
         usb_xfer(b, q->pending, 1, tmp, 6 + payload, NULL);
         free(tmp);
     }
@@ -123,10 +124,12 @@ static void usb_write(HvBdif *b, uint64_t reg, uint64_t v) {
         }
         /* A response: take it now. */
         if (!b->usb->rom_on) break;
-        uint32_t room = 0;
+        uint64_t room = 0;
         usb_xfer(b, v, 0, NULL, 0, &room);
+        /* One byte past the limit is enough for hv_vusb_put_response to refuse a longer one. */
+        if (room > 2 + HV_VUSB_MAX_RESPONSE + 1) room = 2 + HV_VUSB_MAX_RESPONSE + 1;
         uint8_t *tmp = room ? malloc(room) : NULL;
-        uint32_t n = tmp ? usb_xfer(b, v, 0, tmp, room, NULL) : 0;
+        uint32_t n = tmp ? usb_xfer(b, v, 0, tmp, (uint32_t)room, NULL) : 0;
         if (n >= 2) hv_vusb_put_response(b->usb, tmp[0], tmp[1], tmp + 2, n - 2);
         free(tmp);
         q->done = 1;
@@ -182,7 +185,8 @@ static void command(HvBdif *b, HvDisk *disk, uint64_t req_pa) {
         fprintf(stderr, "bdif %s: sector %u len %u flags %x -> %s\n", disk == b->aux ? "aux" : "root", sector[2],
                 req[1].len, req[1].flags, ret ? "failed" : "ok");
     }
-    hv_phys_write(b->m, req[2].addr, &ret, 1);
+    /* The result goes to RAM only, never to a device's register. */
+    if (hv_phys_ptr(b->m, req[2].addr, 1)) hv_phys_write(b->m, req[2].addr, &ret, 1);
 }
 
 static void bdif_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {

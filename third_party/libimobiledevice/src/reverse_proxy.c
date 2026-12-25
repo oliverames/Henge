@@ -56,6 +56,16 @@
 #define RP_PROXY_MSG 0x105
 #define RP_PLIST_MSG 0xbbaa
 
+/* HengeVM: the device chooses how much of these there is. A restore has a few connections and plists of some
+   hundred bytes. */
+#define MAX_CONNECTIONS 64
+#define MAX_PLIST_LENGTH (64 << 20)
+
+static int _reverse_proxy_stop(reverse_proxy_client_t client)
+{
+	return __atomic_load_n(&client->stop, __ATOMIC_ACQUIRE);
+}
+
 /**
  * Convert a service_error_t value to a reverse_proxy_error_t value.
  * Used internally to get correct error codes.
@@ -173,9 +183,10 @@ static int _reverse_proxy_handle_proxy_cmd(reverse_proxy_client_t client)
 
 	/* Now try to handle actual messages */
 	/* Connect: 0 3 hostlen <host> <port> */
-	if (buf[0] == 0 && buf[1] == 3) {
-		uint16_t *p = (uint16_t *)&buf[bytes - 2];
-		port = be16toh(*p);
+	if (bytes >= 5 && buf[0] == 0 && buf[1] == 3) {
+		uint16_t p;
+		memcpy(&p, &buf[bytes - 2], sizeof(p));
+		port = be16toh(p);
 		buf[bytes - 2] = '\0';
 		host = strdup(&buf[3]);
 		_reverse_proxy_log(client, "Connect request to %s:%u", host, port);
@@ -183,12 +194,13 @@ static int _reverse_proxy_handle_proxy_cmd(reverse_proxy_client_t client)
 
 	if (!host || !buf[2]) {
 		/* missing or zero length host name */
+		free(host);
 		free(buf);
 		return 0;
 	}
 
 	/* else wait for messages and forward them */
-	int sockfd = socket_connect(host, port);
+	int sockfd = socket_connect_public(host, port);
 	if (sockfd < 0) {
 		free(buf);
 		_reverse_proxy_log(client, "ERROR: Connection to %s:%u failed: %s", host, port, strerror(errno));
@@ -199,7 +211,7 @@ static int _reverse_proxy_handle_proxy_cmd(reverse_proxy_client_t client)
 	_reverse_proxy_status(client, RP_STATUS_CONNECTED, "Connected to %s:%u", host, port);
 
 	int res = 0, bytes_ret;
-	while (1) {
+	while (!client->ctrl || _reverse_proxy_stop(client->ctrl) != RP_STOP_ALL) {
 		bytes = 0;
 		err = reverse_proxy_receive_with_timeout(client, buf, bufsize, &bytes, 100);
 		if (err == REVERSE_PROXY_E_TIMEOUT || (err == REVERSE_PROXY_E_SUCCESS && !bytes)) {
@@ -224,7 +236,6 @@ static int _reverse_proxy_handle_proxy_cmd(reverse_proxy_client_t client)
 			sent_total += sent;
 			if (sent != bytes) {
 				_reverse_proxy_log(client, "ERROR: Sending proxy payload failed: %s. Sent %u of %u bytes.", strerror(errno), sent, bytes);
-				socket_close(sockfd);
 				res = -1;
 				break;
 			}
@@ -342,9 +353,15 @@ static reverse_proxy_error_t reverse_proxy_client_new(idevice_t device, lockdown
 	return 0;
 }
 
-static void* _reverse_proxy_connection_thread(void *cdata)
+struct reverse_proxy_connection {
+	THREAD_T thread;
+	reverse_proxy_client_t client;
+	int in_use; /* control thread only */
+	int done;
+};
+
+static void _reverse_proxy_run_connection(reverse_proxy_client_t client)
 {
-	reverse_proxy_client_t client = (reverse_proxy_client_t)cdata;
 	uint32_t bytes = 0;
 	reverse_proxy_client_t conn_client = NULL;
 	reverse_proxy_error_t err = REVERSE_PROXY_E_UNKNOWN_ERROR;
@@ -368,6 +385,7 @@ static void* _reverse_proxy_connection_thread(void *cdata)
 		goto leave;
 	}
 	conn_client->type = RP_TYPE_CONN;
+	conn_client->ctrl = client;
 	conn_client->protoversion = client->protoversion;
 	conn_client->log_cb = client->log_cb;
 	conn_client->log_cb_user_data = client->log_cb_user_data;
@@ -430,7 +448,7 @@ static void* _reverse_proxy_connection_thread(void *cdata)
 	_reverse_proxy_status(conn_client, RP_STATUS_READY, "Ready");
 
 	int running = 1;
-	while (client->th_ctrl != THREAD_T_NULL && conn_client && running) {
+	while (_reverse_proxy_stop(client) == RP_RUNNING && conn_client && running) {
 		uint16_t cmd = 0;
 		bytes = 0;
 		err = reverse_proxy_receive_with_timeout(conn_client, (char*)&cmd, sizeof(cmd), &bytes, 1000);
@@ -468,17 +486,43 @@ leave:
 	if (conn_client) {
 		reverse_proxy_client_free(conn_client);
 	}
+}
 
+static void* _reverse_proxy_connection_thread(void *cdata)
+{
+	struct reverse_proxy_connection *conn = (struct reverse_proxy_connection*)cdata;
+	_reverse_proxy_run_connection(conn->client);
+	__atomic_store_n(&conn->done, 1, __ATOMIC_RELEASE);
 	return NULL;
+}
+
+/* Join the connection threads that are done, or with all set, every one. Returns a free slot, if there is one. */
+static struct reverse_proxy_connection* _reverse_proxy_join_connections(struct reverse_proxy_connection *conns, int all)
+{
+	struct reverse_proxy_connection *unused = NULL;
+	int i;
+	for (i = 0; i < MAX_CONNECTIONS; i++) {
+		if (conns[i].in_use && (all || __atomic_load_n(&conns[i].done, __ATOMIC_ACQUIRE))) {
+			thread_join(conns[i].thread);
+			thread_free(conns[i].thread);
+			conns[i].in_use = 0;
+		}
+		if (!conns[i].in_use && !unused) {
+			unused = &conns[i];
+		}
+	}
+	return unused;
 }
 
 static void* _reverse_proxy_control_thread(void *cdata)
 {
 	reverse_proxy_client_t client = (reverse_proxy_client_t)cdata;
-	THREAD_T th_conn = THREAD_T_NULL;
+	struct reverse_proxy_connection conns[MAX_CONNECTIONS];
+	struct reverse_proxy_connection *conn;
 	int running = 1;
+	memset(conns, '\0', sizeof(conns));
 	_reverse_proxy_status(client, RP_STATUS_READY, "Ready");
-	while (client && client->parent && running) {
+	while (_reverse_proxy_stop(client) == RP_RUNNING && running) {
 		uint32_t cmd = 0;
 		uint32_t bytes = 0;
 		reverse_proxy_error_t err = reverse_proxy_receive_with_timeout(client, (char*)&cmd, sizeof(cmd), &bytes, 1000);
@@ -494,10 +538,18 @@ static void* _reverse_proxy_control_thread(void *cdata)
 			/* connection request */
 			debug_info("ReverseProxy<%p> got connect request", client);
 			_reverse_proxy_status(client, RP_STATUS_CONNECT_REQ, "Connect Request");
-			if (thread_new(&th_conn, _reverse_proxy_connection_thread, client) != 0) {
+			conn = _reverse_proxy_join_connections(conns, 0);
+			if (!conn) {
+				_reverse_proxy_log(client, "ERROR: Too many connections, ignoring the request");
+				break;
+			}
+			conn->client = client;
+			conn->done = 0;
+			if (thread_new(&conn->thread, _reverse_proxy_connection_thread, conn) != 0) {
 				debug_info("ERROR: Failed to start connection thread");
-				th_conn = THREAD_T_NULL;
 				running = 0;
+			} else {
+				conn->in_use = 1;
 			}
 			break;
 		case 2:
@@ -516,12 +568,11 @@ static void* _reverse_proxy_control_thread(void *cdata)
 	}
 	_reverse_proxy_log(client, "Terminating");
 
-	client->th_ctrl = THREAD_T_NULL;
-	if (th_conn) {
-		debug_info("joining connection thread");
-		thread_join(th_conn);
-		thread_free(th_conn);
-	}
+	/* unless the client is being freed already */
+	int expected = RP_RUNNING;
+	__atomic_compare_exchange_n(&client->stop, &expected, RP_STOP_COMMANDS, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	debug_info("joining connection threads");
+	_reverse_proxy_join_connections(conns, 1);
 
 	_reverse_proxy_status(client, RP_STATUS_TERMINATE, "Terminated");
 
@@ -645,15 +696,14 @@ reverse_proxy_error_t reverse_proxy_client_free(reverse_proxy_client_t client)
 {
 	if (!client)
 		return REVERSE_PROXY_E_INVALID_ARG;
-	service_client_t parent = client->parent;
-	client->parent = NULL;
+	__atomic_store_n(&client->stop, RP_STOP_ALL, __ATOMIC_RELEASE);
 	if (client->th_ctrl) {
 		debug_info("joining control thread");
 		thread_join(client->th_ctrl);
 		thread_free(client->th_ctrl);
 		client->th_ctrl = THREAD_T_NULL;
 	}
-	reverse_proxy_error_t err = reverse_proxy_error(service_client_free(parent));
+	reverse_proxy_error_t err = reverse_proxy_error(service_client_free(client->parent));
 	free(client->label);
 	free(client);
 
@@ -761,8 +811,8 @@ reverse_proxy_error_t reverse_proxy_receive_plist(reverse_proxy_client_t client,
 
 reverse_proxy_error_t reverse_proxy_receive_plist_with_timeout(reverse_proxy_client_t client, plist_t * plist, uint32_t timeout_ms)
 {
-	uint32_t len;
-	uint32_t bytes;
+	uint32_t len = 0;
+	uint32_t bytes = 0;
 	reverse_proxy_error_t err;
 
 	err = reverse_proxy_receive_with_timeout(client, (char*)&len, sizeof(len), &bytes, timeout_ms);
@@ -774,6 +824,10 @@ reverse_proxy_error_t reverse_proxy_receive_plist_with_timeout(reverse_proxy_cli
 	}
 
 	len = le32toh(len);
+	if (bytes != sizeof(len) || len == 0 || len > MAX_PLIST_LENGTH) {
+		debug_info("ERROR: Invalid packet length %u", len);
+		return REVERSE_PROXY_E_PLIST_ERROR;
+	}
 	char* buf = calloc(1, len);
 	if (!buf) {
 		debug_info("ERROR: Out of memory");

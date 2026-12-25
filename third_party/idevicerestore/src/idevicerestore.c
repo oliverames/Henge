@@ -2677,9 +2677,15 @@ int get_recovery_os_local_policy_tss_response(
 	plist_get_string_val(vol_uuid_node, &vol_uuid_str);
 	unsigned int vuuid[16];
 	unsigned char vol_uuid[16];
+	if (!vol_uuid_str) {
+		logger(LL_ERROR, "Unable to find Ap,VolumeUUID in local policy arguments\n");
+		plist_free(parameters);
+		return -1;
+	}
 	if (sscanf(vol_uuid_str, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", &vuuid[0], &vuuid[1], &vuuid[2], &vuuid[3], &vuuid[4], &vuuid[5], &vuuid[6], &vuuid[7], &vuuid[8], &vuuid[9], &vuuid[10], &vuuid[11], &vuuid[12], &vuuid[13], &vuuid[14], &vuuid[15]) != 16) {
 		logger(LL_ERROR, "Failed to parse Ap,VolumeUUID (%s)\n", vol_uuid_str);
 		free(vol_uuid_str);
+		plist_free(parameters);
 		return -1;
 	}
 	free(vol_uuid_str);

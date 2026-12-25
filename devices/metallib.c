@@ -133,7 +133,7 @@ static int char6_enc(int c) {
    same width there). Literal operands have no bits. */
 typedef struct { uint64_t v; size_t at; uint8_t kind, width, bits; } Field;
 #define REC_FIELDS 72
-typedef struct { uint64_t code; Field f[REC_FIELDS]; unsigned n, total; } Record;
+typedef struct { uint64_t code; Field f[REC_FIELDS]; unsigned n, total; size_t blob; } Record; /* blob: its bytes */
 
 static void rec_add(Record *r, uint64_t v, size_t at, uint8_t kind, uint8_t width, uint8_t bits) {
     if (r->n < REC_FIELDS) r->f[r->n++] = (Field){ v, at, kind, width, bits };
@@ -185,7 +185,8 @@ static int read_abbrev_def(Bits *b, Abbrev *d) {
         if (x == 1 || x == 2) {
             uint64_t w;
             if (bvbr(b, 5, &w) || w > 64 || (x == 2 && w < 2)) return -1;
-            d->op[i] = (AbbrevOp){ x == 1 ? OP_FIXED : OP_VBR, (uint8_t)w, 0 };
+            /* A fixed field of no bits is the literal 0, as LLVM reads it; so no array element is without bits. */
+            d->op[i] = (AbbrevOp){ !w ? OP_LIT : x == 1 ? OP_FIXED : OP_VBR, (uint8_t)w, 0 };
         } else if (x == 3 || x == 4 || x == 5) {
             d->op[i] = (AbbrevOp){ x == 3 ? OP_ARRAY : x == 4 ? OP_CHAR6 : OP_BLOB, 0, 0 };
         } else return -1;
@@ -194,7 +195,7 @@ static int read_abbrev_def(Bits *b, Abbrev *d) {
 }
 
 static int read_record(Bits *b, uint64_t id, const Abbrev *abbrevs, unsigned nab, Record *r) {
-    r->n = r->total = 0;
+    r->n = r->total = 0, r->blob = 0;
     if (id == 3) { /* UNABBREV_RECORD: code, count, operands, all VBR6 */
         uint64_t n;
         if (bvbr(b, 6, &r->code) || bvbr(b, 6, &n)) return -1;
@@ -216,7 +217,7 @@ static int read_record(Bits *b, uint64_t id, const Abbrev *abbrevs, unsigned nab
             if (bvbr(b, 6, &n)) return -1;
             if (o->kind == OP_BLOB) { /* 32-bit aligned bytes, aligned again after */
                 if (balign(b) || n > (b->bits - b->pos) / 8) return -1;
-                b->pos += n * 8;
+                b->pos += n * 8, r->blob = n;
                 if (balign(b)) return -1;
                 if (!have_code) return -1;
                 r->total++;
@@ -269,8 +270,13 @@ typedef struct {
     int have_name;
 } Module;
 
+/* The most entries read of a module's type, value or metadata table. A module is one function's; the largest in
+   macOS 27's own libraries has about 4,200 entries. */
+#define TABLE_MAX ((size_t)1 << 20)
+
 static int grow(void **p, size_t *cap, size_t need, size_t each) {
     if (need <= *cap) return 0;
+    if (need > TABLE_MAX) return -1;
     size_t c = *cap ? *cap : 64;
     while (c < need) c *= 2;
     void *q = realloc(*p, c * each);
@@ -281,60 +287,65 @@ static int grow(void **p, size_t *cap, size_t need, size_t each) {
 
 static int64_t sign_vbr(uint64_t v) { return v & 1 ? -(int64_t)(v >> 1) : (int64_t)(v >> 1); }
 
-static void on_record(Module *m, uint64_t block, const Record *r, unsigned *setbid, int depth) {
+/* These return 0, or -1 for a module not to be read further. */
+static int on_record(Module *m, uint64_t block, const Record *r, unsigned *setbid, int depth) {
     if (block == BLOCKINFO) {
         if (r->code == 1 && r->n) *setbid = (unsigned)r->f[0].v;
     } else if (block == MODULE && depth == 1) {
         if (r->code == 2) m->triple = *r, m->have_triple = 1;
         else if (r->code == 7 || r->code == 8 || r->code == 9 || r->code == 14 || r->code == 15) { /* globals, functions, aliases, ifuncs */
-            if (!grow((void **)&m->values, &m->capvalues, m->nvalues + 1, sizeof *m->values))
-                m->values[m->nvalues++] = (Value){ UINT32_MAX, 0, 0 };
+            if (grow((void **)&m->values, &m->capvalues, m->nvalues + 1, sizeof *m->values)) return -1;
+            m->values[m->nvalues++] = (Value){ UINT32_MAX, 0, 0 };
         }
     } else if (block == TYPES && depth == 2) {
-        if (r->code == 1 || r->code == 19) return; /* NUMENTRY, STRUCT_NAME */
-        if (grow((void **)&m->types, &m->captypes, m->ntypes + 1, 1)) return;
+        if (r->code == 1 || r->code == 19) return 0; /* NUMENTRY, STRUCT_NAME */
+        if (grow((void **)&m->types, &m->captypes, m->ntypes + 1, 1)) return -1;
         m->types[m->ntypes++] = r->code == 7 && r->n && r->f[0].v <= 64 ? (uint8_t)r->f[0].v : 0; /* INTEGER: width */
     }
+    return 0;
 }
 
 static uint32_t const_type; /* the CONSTANTS block's current type (SETTYPE); per walk, reset as each block starts */
 
-static void on_constant(Module *m, const Record *r) {
-    if (r->code == 1) { if (r->n) const_type = (uint32_t)r->f[0].v; return; } /* SETTYPE */
-    if (grow((void **)&m->values, &m->capvalues, m->nvalues + 1, sizeof *m->values)) return;
+static int on_constant(Module *m, const Record *r) {
+    if (r->code == 1) { if (r->n) const_type = (uint32_t)r->f[0].v; return 0; } /* SETTYPE */
+    if (grow((void **)&m->values, &m->capvalues, m->nvalues + 1, sizeof *m->values)) return -1;
     Value v = { const_type, 0, 0 };
     int is_int = const_type < m->ntypes && m->types[const_type];
     if (r->code == 4 && r->n && is_int) v.is_int = 1, v.v = sign_vbr(r->f[0].v); /* INTEGER */
     else if (r->code == 2 && is_int) v.is_int = 1, v.v = 0;                       /* NULL: an integer's is 0 */
     m->values[m->nvalues++] = v;
+    return 0;
 }
 
-static void on_metadata(Module *m, const Record *r) {
+static int on_metadata(Module *m, const Record *r) {
     switch (r->code) {
-    case 35: /* STRINGS: count, offsets size, blob */
-        if (r->n && !grow((void **)&m->meta, &m->capmeta, m->nmeta + r->f[0].v, sizeof *m->meta)) {
-            memset(m->meta + m->nmeta, 0, (size_t)r->f[0].v * sizeof *m->meta);
-            m->nmeta += (size_t)r->f[0].v;
-        }
-        return;
+    case 35: { /* STRINGS: count, offsets size, blob (which starts with a VBR6 length for each string) */
+        if (!r->n) return 0;
+        uint64_t n = r->f[0].v;
+        if (n > r->blob * 8 / 6 || grow((void **)&m->meta, &m->capmeta, m->nmeta + (size_t)n, sizeof *m->meta)) return -1;
+        if (n) memset(m->meta + m->nmeta, 0, (size_t)n * sizeof *m->meta);
+        m->nmeta += (size_t)n;
+        return 0;
+    }
     case 4: /* NAME: the next NAMED_NODE's */
         m->have_name = 0;
         if (r->n == r->total && r->n < sizeof m->name) {
             for (unsigned i = 0; i < r->n; i++) m->name[i] = (char)r->f[i].v;
             m->name[r->n] = 0, m->have_name = 1;
         }
-        return;
+        return 0;
     case 10: /* NAMED_NODE: its nodes' ids */
         if (m->have_name && r->n == 1) {
             if (!strcmp(m->name, "air.version")) m->version_node = (int64_t)r->f[0].v;
             if (!strcmp(m->name, "air.language_version")) m->language_node = (int64_t)r->f[0].v;
         }
         m->have_name = 0;
-        return;
+        return 0;
     case 6: case 11: case 36: case 38: case 39: /* KIND, ATTACHMENT, GLOBAL_DECL_ATTACHMENT, INDEX_OFFSET, INDEX */
-        return;
+        return 0;
     }
-    if (grow((void **)&m->meta, &m->capmeta, m->nmeta + 1, sizeof *m->meta)) return;
+    if (grow((void **)&m->meta, &m->capmeta, m->nmeta + 1, sizeof *m->meta)) return -1;
     Meta x;
     memset(&x, 0, sizeof x);
     if (r->code == 2 && r->n == 2) x.kind = 1, x.ty = (uint32_t)r->f[0].v, x.val = r->f[1].v; /* VALUE: type, value id */
@@ -343,10 +354,11 @@ static void on_metadata(Module *m, const Record *r) {
         for (unsigned i = 0; i < r->n; i++) x.op[i] = r->f[i];
     }
     m->meta[m->nmeta++] = x;
+    return 0;
 }
 
-/* Walks a block whose header has been read. The module's own type, constant and metadata blocks are read; every other
-   block is skipped whole. */
+/* Walks a block whose header has been read. The module's own BLOCKINFO, type, constant and metadata blocks are read;
+   every other block is skipped whole, so this goes one level deep (a frame here is about 50 KB). */
 static int walk(Bits *b, Module *m, uint64_t block, unsigned width, int depth) {
     Abbrev local[LOCAL_ABBREVS];
     unsigned nab = 0, setbid = 0;
@@ -365,7 +377,7 @@ static int walk(Bits *b, Module *m, uint64_t block, unsigned width, int depth) {
             if (bvbr(b, 8, &id) || bvbr(b, 4, &aw) || balign(b) || bget(b, 32, &words)) break;
             size_t end = b->pos + words * 32;
             if (end > b->bits) break;
-            int inner = id == BLOCKINFO || (depth == 1 && block == MODULE && (id == TYPES || id == CONSTANTS || id == METADATA));
+            int inner = depth == 1 && block == MODULE && (id == BLOCKINFO || id == TYPES || id == CONSTANTS || id == METADATA);
             if (inner) {
                 if (aw < 1 || aw > 32 || walk(b, m, id, (unsigned)aw, depth + 1) || b->pos != end) break;
             } else b->pos = end;
@@ -383,9 +395,8 @@ static int walk(Bits *b, Module *m, uint64_t block, unsigned width, int depth) {
             continue;
         }
         if (read_record(b, a, local, nab, r)) break;
-        if (block == CONSTANTS && depth == 2) on_constant(m, r);
-        else if (block == METADATA && depth == 2) on_metadata(m, r);
-        else on_record(m, block, r, &setbid, depth);
+        if (block == CONSTANTS && depth == 2 ? on_constant(m, r)
+            : block == METADATA && depth == 2 ? on_metadata(m, r) : on_record(m, block, r, &setbid, depth)) break;
     }
     free(r);
     return rc;
@@ -411,16 +422,20 @@ static int point_at(uint8_t *bc, const Module *m, const Field *f, uint32_t ty, i
     return -1;
 }
 
+/* The node a metadata id (from the file, -1 if absent) names, if it is one read with nops operands. */
+static const Meta *node_of(const Module *m, int64_t id, unsigned nops) {
+    if (id < 0 || (uint64_t)id >= m->nmeta) return NULL;
+    const Meta *x = &m->meta[id];
+    return x->kind == 2 && x->nops == nops ? x : NULL;
+}
+
 /* Points a version node's operands at metadata holding want[] (want[i] < 0: leave operand i). Where no constant holds
    want[i] and lower_ok has bit i (a minor version), the highest one below it does: an older version than the target's,
    which it also reads (*why notes it). Changes counted, -1 not possible. */
 static int retarget_node(uint8_t *bc, const Module *m, int64_t node, const int64_t *want, unsigned n, unsigned lower_ok,
                          const char *missing, const char *lowered, const char **why) {
-    if (node < 0 || (uint64_t)node >= m->nmeta || m->meta[node].kind != 2 || m->meta[node].nops != n) {
-        *why = "a version node is not one this reads";
-        return -1;
-    }
-    const Meta *x = &m->meta[node];
+    const Meta *x = node_of(m, node, n);
+    if (!x) { *why = "a version node is not one this reads"; return -1; }
     int changed = 0;
     for (unsigned i = 0; i < n; i++) {
         if (want[i] < 0) continue;
@@ -484,12 +499,11 @@ static int relabel_bitcode(uint8_t *code, size_t len, const HvMetallibTarget *t,
     {
         uint32_t ty;
         int64_t maj, min;
-        if (m->version_node >= 0 && m->meta[m->version_node].kind == 2 && m->meta[m->version_node].nops == 3 &&
-            !meta_int(m, m->meta[m->version_node].op[0].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->version_node].op[1].v - 1, &ty, &min) &&
+        const Meta *vn = node_of(m, m->version_node, 3), *ln = node_of(m, m->language_node, 4);
+        if (vn && !meta_int(m, vn->op[0].v - 1, &ty, &maj) && !meta_int(m, vn->op[1].v - 1, &ty, &min) &&
             (maj < t->air_major || (maj == t->air_major && min <= t->air_minor)))
             ver[0] = ver[1] = -1;
-        if (m->language_node >= 0 && m->meta[m->language_node].kind == 2 && m->meta[m->language_node].nops == 4 &&
-            !meta_int(m, m->meta[m->language_node].op[1].v - 1, &ty, &maj) && !meta_int(m, m->meta[m->language_node].op[2].v - 1, &ty, &min) &&
+        if (ln && !meta_int(m, ln->op[1].v - 1, &ty, &maj) && !meta_int(m, ln->op[2].v - 1, &ty, &min) &&
             (maj < t->lang_major || (maj == t->lang_major && min <= t->lang_minor)))
             lang[1] = lang[2] = -1;
     }
@@ -513,6 +527,10 @@ out:
 
 /* ---- the library ---- */
 
+/* How many times the size of a library's bitcode is read for its functions. Their modules are apart or the same one
+   (Core Image's libraries), so macOS 27's own need 1. */
+#define BITCODE_READS 4
+
 int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetallibTarget *t, const char **why) {
     const char *dummy;
     if (!why) why = &dummy;
@@ -527,19 +545,21 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
     if ((other_os || rd16(buf + 12) > t->os_major) && (rd16(buf + 12) != t->os_major || rd16(buf + 14) != 0))
         wr16(buf + 12, t->os_major), wr16(buf + 14, 0), changed++;
     uint64_t fl = rd64(buf + 24), fls = rd64(buf + 32), bc = rd64(buf + 72), bcs = rd64(buf + 80);
-    if (fl > len || fls > len - fl - 4 || bc > len || bcs > len - bc) return changed;
+    if (fl > len - 4 || fls > len - 4 - fl || bc > len || bcs > len - bc) return changed;
     const uint8_t *end = buf + fl + 4 + fls; /* the size counts the entries after the count */
     uint32_t count = rd32(buf + fl);
     uint8_t *f = buf + fl + 4;
-    for (uint32_t k = 0; k < count && f + 4 <= end; k++) {
+    uint64_t left = bcs * BITCODE_READS, last_off = ~0ull, last_size = 0; /* the last module read, */
+    const uint8_t *last_hash = NULL;                                      /* and its new hash if it changed */
+    for (uint32_t k = 0; k < count && end - f >= 4; k++) {
         uint32_t size = rd32(f);
         if (size < 4 || size > (size_t)(end - f)) break;
         uint8_t *hash = NULL, *tg = f + 4, *fend = f + size;
         uint64_t mdsz = 0, bc_off = ~0ull;
-        while (tg + 6 <= fend && memcmp(tg, "ENDT", 4) != 0) {
+        while (fend - tg >= 6 && memcmp(tg, "ENDT", 4) != 0) {
             uint16_t n = rd16(tg + 4);
             uint8_t *d = tg + 6;
-            if (d + n > fend) break;
+            if (n > fend - d) break;
             if (!memcmp(tg, "VERS", 4) && n >= 8) {
                 if (rd16(d) == t->air_major && rd16(d + 2) > t->air_minor) wr16(d + 2, t->air_minor), changed++;
                 if (rd16(d + 4) > t->lang_major || (rd16(d + 4) == t->lang_major && rd16(d + 6) > t->lang_minor))
@@ -554,6 +574,17 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
             tg = d + n;
         }
         if (stage >= 2 && hash && bc_off != ~0ull && bc_off <= bcs && mdsz <= bcs - bc_off) {
+            if (bc_off == last_off && mdsz == last_size) { /* the same module: done already */
+                if (last_hash) memcpy(hash, last_hash, 32);
+                f += size;
+                continue;
+            }
+            if (mdsz > left) {
+                if (!*why) *why = "the functions' bitcode overlaps";
+                f += size;
+                continue;
+            }
+            left -= mdsz, last_off = bc_off, last_size = mdsz, last_hash = NULL;
             uint8_t *code = buf + bc + bc_off;
             const char *w = NULL;
             int c = relabel_bitcode(code, (size_t)mdsz, t, stage >= 3, &w);
@@ -561,6 +592,7 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
             int p = relabel_plain_triples(code, (size_t)mdsz, t);
             if (c > 0 || p > 0) {
                 CC_SHA256(code, (CC_LONG)mdsz, hash);
+                last_hash = hash;
                 changed += (c > 0 ? c : 0) + p;
             }
         }
@@ -571,4 +603,89 @@ int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetalli
 
 int hv_metallib_relabel(uint8_t *buf, size_t len, int stage, const char **why) {
     return hv_metallib_relabel_for(buf, len, stage, &hv_metallib_ios17, why);
+}
+
+/* ---- whether Metal can read it ---- */
+
+/* The bytes of a name and its NUL at p, at most n; 0 if there is no NUL. */
+static size_t name_bytes(const uint8_t *p, size_t n) {
+    const uint8_t *nul = memchr(p, 0, n);
+    return nul ? (size_t)(nul - p) + 1 : 0;
+}
+
+/* A counted list of names, each with extra bytes after it (VATT, CNST). */
+static int names_fit(const uint8_t *d, size_t n, size_t extra, uint16_t *count) {
+    if (n < 2) return 0;
+    *count = rd16(d);
+    size_t at = 2;
+    for (uint32_t i = *count; i; i--) {
+        size_t name = name_bytes(d + at, n - at);
+        if (!name || n - at - name < extra) return 0;
+        at += name + extra;
+    }
+    return 1;
+}
+
+/* One function's metadata: tags up to ENDT, all within its section. Takes its size off *left. */
+static int metadata_ok(const uint8_t *p, uint64_t size, uint64_t off, uint64_t *left) {
+    if (size < 8 || off > size - 8) return 0;
+    const uint8_t *end = p + size, *tg = p + off + 4;
+    int attributes = -1; /* the VATT just read: VATY follows, with as many types */
+    while (end - tg >= 4 && memcmp(tg, "ENDT", 4) != 0) {
+        if (end - tg < 6) return 0;
+        uint16_t n = rd16(tg + 4), count;
+        const uint8_t *d = tg + 6;
+        if (n > end - d || n + 6u > *left) return 0;
+        *left -= n + 6u;
+        int types = !memcmp(tg, "VATY", 4);
+        if (types != (attributes >= 0)) return 0;
+        if (types) {
+            if (n < 2 || rd16(d) != attributes || n - 2 < attributes) return 0;
+            attributes = -1;
+        } else if (!memcmp(tg, "VATT", 4)) {
+            if (!names_fit(d, n, 2, &count)) return 0;
+            attributes = count;
+        } else if (!memcmp(tg, "CNST", 4) && !names_fit(d, n, 4, &count)) {
+            return 0;
+        }
+        tg = d + n;
+    }
+    return end - tg >= 4 && attributes < 0;
+}
+
+int hv_metallib_ok(const uint8_t *buf, size_t len) {
+    if (len < 88 || memcmp(buf, "MTLB", 4) != 0) return 0;
+    uint64_t part[4][2]; /* the function list, the public and the private metadata, the bitcode */
+    for (int i = 0; i < 4; i++) {
+        part[i][0] = rd64(buf + 24 + i * 16), part[i][1] = rd64(buf + 32 + i * 16);
+        if (part[i][0] > len || part[i][1] > len - part[i][0]) return 0;
+    }
+    if (len - part[0][0] < 4 || part[0][1] > len - part[0][0] - 4) return 0;
+    uint64_t left = len; /* of metadata to read: each function has its own, or the same small one */
+    const uint8_t *f = buf + part[0][0] + 4, *end = f + part[0][1]; /* the size counts the entries after the count */
+    for (uint32_t count = rd32(f - 4); count; count--) {
+        if (end - f < 4) return 0;
+        uint32_t size = rd32(f);
+        if (size < 8 || size > (size_t)(end - f)) return 0;
+        const uint8_t *tg = f + 4, *fend = f + size, *name = NULL, *type = NULL, *offsets = NULL, *code = NULL;
+        while (fend - tg >= 6 && memcmp(tg, "ENDT", 4) != 0) {
+            uint16_t n = rd16(tg + 4);
+            const uint8_t *d = tg + 6;
+            if (n > fend - d) return 0;
+            if (!memcmp(tg, "NAME", 4) && name_bytes(d, n)) name = d;
+            else if (!memcmp(tg, "TYPE", 4) && n == 1) type = d;
+            else if (!memcmp(tg, "OFFT", 4) && n == 24) offsets = d;
+            else if (!memcmp(tg, "MDSZ", 4) && n == 8) code = d;
+            tg = d + n;
+        }
+        if (fend - tg < 4 || memcmp(tg, "ENDT", 4) != 0 || !name || !type || !offsets || !code) return 0;
+        /* vertex, fragment, kernel, visible, extern (not among functionNames), intersection, mesh, object */
+        if (*type > 8 || *type == 3) return 0;
+        uint64_t code_at = rd64(offsets + 16);
+        if (code_at > part[3][1] || rd64(code) > part[3][1] - code_at) return 0;
+        for (int i = 1; i < 3; i++)
+            if (!metadata_ok(buf + part[i][0], part[i][1], rd64(offsets + (i - 1) * 8), &left)) return 0;
+        f += size;
+    }
+    return 1;
 }

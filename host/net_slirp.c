@@ -254,11 +254,18 @@ static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     }
 }
 
+/* An IPv4 frame to 127.0.0.0/8 or 0.0.0.0/8: neither belongs on a wire, and older versions of libslirp (the iOS
+   build's) would connect it to the host itself. */
+static int to_this_host(const uint8_t *p, uint32_t len) {
+    return len >= 14 + 20 && p[12] == 0x08 && p[13] == 0x00 && (p[30] == 127 || p[30] == 0);
+}
+
 /* CPU thread: the guest sent a frame. */
 static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
+    if (to_this_host(frame, len)) return;
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
     if (push(&to_host, frame, len)) {
         char c = 0;
@@ -321,6 +328,7 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     cfg.vhostname = "hengevm";
     cfg.if_mtu = 1500;
     cfg.if_mru = 1500;
+    cfg.disable_host_loopback = true; /* 10.0.2.2 is a gateway, not a way to what listens on the host's 127.0.0.1 */
     slirp = slirp_new(&cfg, &callbacks, NULL);
     if (!slirp) { hv_net_detach(); return -1; }
     if (getenv("HV_NET_FWD")) { /* debugging: "hostport:guestport", from this Mac's loopback into the guest */
