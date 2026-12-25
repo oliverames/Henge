@@ -48,6 +48,7 @@
 #define ASR_PAYLOAD_PACKET_SIZE 1450
 #define ASR_PAYLOAD_CHUNK_SIZE 131072
 #define ASR_CHECKSUM_CHUNK_SIZE 131072
+#define ASR_OOB_CHUNK_SIZE 1048576
 
 int asr_open_with_timeout(idevice_t device, asr_client_t* asr, uint16_t port)
 {
@@ -280,6 +281,8 @@ int asr_perform_validation(asr_client_t asr, ipsw_file_handle_t file)
 			logger(LL_ERROR, "Unable to find command node in validation request\n");
 			return -1;
 		}
+		free(command);
+		command = NULL;
 		plist_get_string_val(node, &command);
 
 		// Added for iBridgeOS 9.0 - second initiate request to change to checksum chunks
@@ -342,7 +345,14 @@ int asr_handle_oob_data_request(asr_client_t asr, plist_t packet, ipsw_file_hand
 	}
 	plist_get_uint_val(oob_offset_node, &oob_offset);
 
-	oob_data = (char*) malloc(oob_length);
+	/* HengeVM: the device chooses both, so stay in the image and send it in pieces */
+	uint64_t size = ipsw_file_size(file);
+	if (oob_offset > size || oob_length > size - oob_offset) {
+		logger(LL_ERROR, "OOB data at 0x%" PRIx64 ", length %" PRIu64 " is outside of the filesystem\n", oob_offset, oob_length);
+		return -1;
+	}
+
+	oob_data = (char*) malloc(ASR_OOB_CHUNK_SIZE);
 	if (oob_data == NULL) {
 		logger(LL_ERROR, "Out of memory\n");
 		return -1;
@@ -353,17 +363,21 @@ int asr_handle_oob_data_request(asr_client_t asr, plist_t packet, ipsw_file_hand
 		free(oob_data);
 		return -1;
 	}
-	int64_t ir = ipsw_file_read(file, oob_data, oob_length);
-	if (ir != oob_length) {
-		logger(LL_ERROR, "Unable to read OOB data from filesystem offset 0x%" PRIx64 ", oob_length %" PRIu64 ", read returned %" PRIi64"\n", oob_offset, oob_length, ir);
-		free(oob_data);
-		return -1;
-	}
-
-	if (asr_send_buffer(asr, oob_data, oob_length) < 0) {
-		logger(LL_ERROR, "Unable to send OOB data to ASR\n");
-		free(oob_data);
-		return -1;
+	while (oob_length > 0) {
+		size_t chunk = (oob_length < ASR_OOB_CHUNK_SIZE) ? oob_length : ASR_OOB_CHUNK_SIZE;
+		int64_t ir = ipsw_file_read(file, oob_data, chunk);
+		if (ir != (int64_t)chunk) {
+			logger(LL_ERROR, "Unable to read OOB data from filesystem offset 0x%" PRIx64 ", length %zu, read returned %" PRIi64"\n", oob_offset, chunk, ir);
+			free(oob_data);
+			return -1;
+		}
+		if (asr_send_buffer(asr, oob_data, chunk) < 0) {
+			logger(LL_ERROR, "Unable to send OOB data to ASR\n");
+			free(oob_data);
+			return -1;
+		}
+		oob_offset += chunk;
+		oob_length -= chunk;
 	}
 	free(oob_data);
 	return 0;

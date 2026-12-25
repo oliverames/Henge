@@ -183,12 +183,16 @@ static int xlog(void) {
 
 /* ---- guest memory ---- */
 
+/* The controller's DMA reaches RAM only, never a device's registers: a write to its own doorbells would run the
+   rings from inside a ring. Elsewhere a read gives zeros and a write is dropped. */
 static void rd(HvXhci *x, uint64_t pa, void *buf, unsigned len) {
-    if (hv_phys_read(x->m, pa, buf, len) != 0) memset(buf, 0, len);
+    const void *p = hv_phys_ptr(x->m, pa, len);
+    if (p) memcpy(buf, p, len);
+    else memset(buf, 0, len);
 }
 
 static void wr(HvXhci *x, uint64_t pa, const void *buf, unsigned len) {
-    hv_phys_write(x->m, pa, buf, len);
+    if (len && hv_phys_ptr(x->m, pa, len)) hv_phys_write(x->m, pa, buf, len);
 }
 
 static uint32_t rd32(HvXhci *x, uint64_t pa) {
@@ -249,13 +253,18 @@ static void transfer_event(HvXhci *x, uint64_t trb_pa, int cc, uint32_t residual
 
 /* ---- rings ---- */
 
-/* Next TRB the guest owns on a ring, following links; 0 if the ring is empty. */
+/* The most TRBs taken from a ring in one go; hv_xhci_poll takes the rest. A ring can link back to itself, and the
+   device lock is held here. macOS rings the doorbell for a few at a time, and its ring segments hold 256. */
+#define RING_BUDGET 4096
+
+/* Next TRB the guest owns on a ring, following links; 0 if the ring is empty or not in RAM. */
 static int ring_peek(HvXhci *x, HvXhciRing *r, uint32_t trb[4], uint64_t *at) {
     for (int guard = 0; guard < 64; guard++) {
         /* The guest writes the TRB, then its cycle bit, from another core:
            read the control word first (acquire), then the rest. */
         uint32_t *ctl = hv_phys_ptr(x->m, r->dequeue + 12, 4);
-        uint32_t c = ctl ? __atomic_load_n(ctl, __ATOMIC_ACQUIRE) : 0;
+        if (!ctl) return 0;
+        uint32_t c = __atomic_load_n(ctl, __ATOMIC_ACQUIRE);
         if ((c & 1) != (uint32_t)r->ccs) return 0;
         rd(x, r->dequeue, trb, 12);
         trb[3] = c;
@@ -441,7 +450,7 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
                 src = tmp;
             } else if (rid == 0x3f) { /* the vendor data channel: nothing on it */
                 memset(tmp, 0, 16);
-                len = 16;
+                src = tmp, len = 16;
             } else { /* 0x44 is a constant report: zeros, as far as we are concerned */
                 memset(out, 0, (size_t)max);
                 return max;
@@ -467,14 +476,20 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
     return len;
 }
 
-/* Run the control transfers queued on the device's endpoint 0. */
+/* Run the control transfers queued on the device's endpoint 0. ep_running[0] (no endpoint has that index) says
+   whether the budget ran out before the ring did. */
 static void run_ep0(HvXhci *x, int slot) {
     HvXhciRing *r = &x->slots[slot].ep[1];
     uint32_t trb[4];
     uint64_t at;
     uint8_t setup[8], reply[256];
-    int reply_len = 0, stalled = 0;
+    int reply_len = 0, stalled = 0, budget = RING_BUDGET;
+    x->slots[slot].ep_running[0] = 0;
     while (ring_peek(x, r, trb, &at)) {
+        if (budget-- == 0) {
+            x->slots[slot].ep_running[0] = 1;
+            return;
+        }
         int type = (trb[3] >> 10) & 0x3f;
         int ioc = (trb[3] >> 5) & 1;
         if (type == TRB_SETUP) {
@@ -536,9 +551,10 @@ static void run_ep_in(HvXhci *x, int slot) {
     HvXhciRing *r = &s->ep[dci];
     uint32_t trb[4];
     uint64_t at;
+    int budget = RING_BUDGET; /* a TRB of another type uses up no report */
     pthread_mutex_lock(&x->mu);
     if (s->dev == 0) {
-        while (x->rhead != x->rtail && ring_peek(x, r, trb, &at)) {
+        while (x->rhead != x->rtail && budget-- > 0 && ring_peek(x, r, trb, &at)) {
             int type = (trb[3] >> 10) & 0x3f;
             ring_advance(r);
             if (type != TRB_NORMAL) continue;
@@ -551,7 +567,7 @@ static void run_ep_in(HvXhci *x, int slot) {
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
     } else if (s->dev == 2) {
-        while (x->ms_rhead != x->ms_rtail && ring_peek(x, r, trb, &at)) {
+        while (x->ms_rhead != x->ms_rtail && budget-- > 0 && ring_peek(x, r, trb, &at)) {
             int type = (trb[3] >> 10) & 0x3f;
             ring_advance(r);
             if (type != TRB_NORMAL) continue;
@@ -563,7 +579,7 @@ static void run_ep_in(HvXhci *x, int slot) {
             transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
         }
     } else {
-        while (x->tp_rhead != x->tp_rtail && ring_peek(x, r, trb, &at)) {
+        while (x->tp_rhead != x->tp_rtail && budget-- > 0 && ring_peek(x, r, trb, &at)) {
             int type = (trb[3] >> 10) & 0x3f;
             ring_advance(r);
             if (type != TRB_NORMAL) continue;
@@ -664,10 +680,17 @@ static int configure_endpoints(HvXhci *x, int slot, uint64_t input, int deconfig
     return CC_SUCCESS;
 }
 
+/* Slot 0 is no device's: its ep_running[0] says the same for the command ring as in run_ep0. */
 static void run_commands(HvXhci *x) {
     uint32_t trb[4];
     uint64_t at;
+    int budget = RING_BUDGET;
+    x->slots[0].ep_running[0] = 0;
     while (ring_peek(x, &x->cmd, trb, &at)) {
+        if (budget-- == 0) {
+            x->slots[0].ep_running[0] = 1;
+            return;
+        }
         ring_advance(&x->cmd);
         int type = (trb[3] >> 10) & 0x3f;
         int slot = (int)(trb[3] >> 24);
@@ -677,6 +700,11 @@ static void run_commands(HvXhci *x) {
         /* The slot ID is the guest's to write (8 bits): every command but these two indexes x->slots with it. */
         if (type != TRB_ENABLE_SLOT && type != TRB_NOOP_CMD && (slot < 1 || slot > HV_XHCI_SLOTS)) {
             cmd_completion(x, at, CC_SLOT_NOT_ENABLED, slot);
+            continue;
+        }
+        int dci = (trb[3] >> 16) & 0x1f; /* endpoint IDs start at 1: index 0 in the context is the slot's own */
+        if ((type == TRB_RESET_EP || type == TRB_STOP_EP || type == TRB_SET_TR_DEQUEUE) && dci == 0) {
+            cmd_completion(x, at, CC_TRB_ERROR, slot);
             continue;
         }
         switch (type) {
@@ -713,13 +741,10 @@ static void run_commands(HvXhci *x) {
             }
             break;
         }
-        case TRB_RESET_EP: {
-            int dci = (trb[3] >> 16) & 0x1f;
+        case TRB_RESET_EP:
             set_ep_state(x, slot, dci, 3); /* stopped */
             break;
-        }
         case TRB_STOP_EP: {
-            int dci = (trb[3] >> 16) & 0x1f;
             x->slots[slot].ep_running[dci] = 0;
             set_ep_state(x, slot, dci, 3);
             /* The dequeue pointer goes back into the context for the driver to read. */
@@ -728,7 +753,6 @@ static void run_commands(HvXhci *x) {
             break;
         }
         case TRB_SET_TR_DEQUEUE: {
-            int dci = (trb[3] >> 16) & 0x1f;
             uint64_t p = (uint64_t)trb[1] << 32 | trb[0];
             x->slots[slot].ep[dci].dequeue = p & ~0xfull;
             x->slots[slot].ep[dci].ccs = (int)(p & 1);
@@ -736,7 +760,7 @@ static void run_commands(HvXhci *x) {
             break;
         }
         case TRB_RESET_DEVICE: {
-            for (int dci = 2; dci < HV_XHCI_EPS; dci++) x->slots[slot].ep_running[dci] = 0;
+            for (int d = 2; d < HV_XHCI_EPS; d++) x->slots[slot].ep_running[d] = 0;
             uint32_t dw3 = (uint32_t)1 << 27; /* default state, address 0 */
             wr(x, out_ctx(x, slot) + 12, &dw3, 4);
             x->slots[slot].configured = 0;
@@ -835,7 +859,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (n++ < 60) fprintf(stderr, "xhci: read +%llx (%u)\n", (unsigned long long)off, size);
     }
     if (off < CAPLENGTH) {
-        static const uint32_t cap[8] = {
+        static const uint32_t cap[CAPLENGTH / 4] = { /* the rest of the space reads as zero */
             CAPLENGTH | 0x0100u << 16,                           /* CAPLENGTH, HCIVERSION 1.0 */
             HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)HV_XHCI_PORTS << 24, /* slots, interrupters, ports */
             1u << 4,                                             /* ERST max 2 segments */
@@ -847,7 +871,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         };
         uint32_t i = (uint32_t)off / 4;
         v = cap[i];
-        if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
+        if (size == 8 && i + 1 < CAPLENGTH / 4) v |= (uint64_t)cap[i + 1] << 32;
         v >>= 8 * (off & 3);
     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
         static const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | ((1u << HV_XHCI_PORTS) - 1u) << 8, 0};
@@ -1253,8 +1277,13 @@ int hv_xhci_mouse_ready(const HvXhci *x) {
 
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
-    for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
-        if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
+    if (x->slots[0].ep_running[0]) run_commands(x);
+    for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+        struct HvXhciSlot *s = &x->slots[slot];
+        if (s->dev < 0) continue;
+        if (s->ep_running[0] && s->ep_running[1]) run_ep0(x, slot);
+        run_ep_in(x, slot);
+    }
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {

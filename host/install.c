@@ -3,8 +3,8 @@
    as a USB device, and a standard restore (personalized with Apple's signing
    server for this machine's ECID, then the restore OS writes the disk) runs
    over that link. The restore tools are the open-source libirecovery,
-   usbmuxd and idevicerestore, unmodified apart from the boot-ROM exploit left
-   out, talking to the guest through host/libusb_shim.c. Nothing of Apple's is
+   usbmuxd and idevicerestore, without the boot-ROM exploit and with checks on what
+   the guest sends (marked HengeVM), talking to the guest through host/libusb_shim.c. Nothing of Apple's is
    decrypted or patched here: encrypted images go to the guest as they are, and
    the restore OS asks for its keys itself (the host just fetches the URL). */
 

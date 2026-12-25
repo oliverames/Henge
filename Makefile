@@ -14,7 +14,12 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_ipsw_info
+        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_ipsw_info \
+        $(B)/test_metallib_bounds $(B)/test_usb_bounds $(B)/test_virtio_bounds \
+        $(B)/test_engine_bounds \
+        $(B)/test_share_bounds $(B)/test_restore_bounds \
+        $(B)/test_graphics_bounds \
+        $(B)/test_graphics_rings $(B)/test_mac_screenshot
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -107,6 +112,20 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
+# pvg_metal.m is part of this test, over a stand-in for the device below it.
+$(B)/test_graphics_bounds: tests/test_graphics_bounds.m tests/fuzz_pipelines.m tests/fuzz_pipelines.h devices/pvg_metal.m $(B)/metallib.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations tests/test_graphics_bounds.m tests/fuzz_pipelines.m $(B)/metallib.o $(METAL_LIBS) -o $@
+
+# pvg_lite.c is part of this test, over a stand-in for its Metal side.
+$(B)/test_graphics_rings: tests/test_graphics_rings.c devices/pvg_lite.c $(ENGINE) $(B)/gicv3.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) tests/test_graphics_rings.c $(ENGINE) $(B)/gicv3.o -framework CoreFoundation -o $@
+
+# pvg_mac.m is part of this test, built as pvg_mac.o is.
+$(B)/test_mac_screenshot: tests/test_mac_screenshot.m devices/pvg_mac.m $(ENGINE) $(DEV) devices/*.h core/*.h host/*.h | $(B)
+	$(CC) -fobjc-arc -O3 -g -Wall -Wno-nullability-completeness -mmacosx-version-min=15.2 -Icore -Ihost -Idevices -c tests/test_mac_screenshot.m -o $@.o
+	$(CC) $@.o $(ENGINE) $(DEV) $(METAL_LIBS) \
+	  -framework AppKit -framework ParavirtualizedGraphics -o $@
+
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
 
@@ -120,6 +139,25 @@ $(B)/test_ipsw_info: tests/test_ipsw_info.c host/ipsw_info.c host/ipsw_info.h | 
 # The device-tree identity rewrite, on crafted blobs (no machine needed).
 $(B)/test_dt_fixup: tests/test_dt_fixup.c host/dt_fixup.c host/dt_fixup.h | $(B)
 	$(CC) $(CFLAGS) tests/test_dt_fixup.c host/dt_fixup.c -o $@
+
+# The Metal library reader, on crafted libraries.
+$(B)/test_metallib_bounds: tests/test_metallib_bounds.c devices/metallib.c devices/metallib.h | $(B)
+	$(CC) $(CFLAGS) tests/test_metallib_bounds.c devices/metallib.c -o $@
+
+# The USB controller, the USB device port and the libusb stand-in, on requests that do not fit.
+$(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV) $(B)/libusb_shim.o $(B)/usb_host.o
+	$(CC) $(CFLAGS) -Ithird_party $^ $(METAL_LIBS) -o $@
+
+# The virtio devices, the guest's network and the interrupt controller, on rings, lengths and offsets that do not fit.
+$(B)/test_virtio_bounds: tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(SLIRP_LIBS) $(METAL_LIBS) -o $@
+
+# The shared folder's server over its socket, and what is read from boot_args. A short wait before a quiet connection makes room.
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h host/boot_args.h $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 tests/test_share_bounds.c host/share.c -o $@
+# The restore libraries, as hengevm links them, with a made-up device.
+$(B)/test_restore_bounds: tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a host/usb_host.h devices/virtio_usb.h | $(B)
+	$(CC) $(CFLAGS) -DHAVE_MBEDTLS $(addprefix -isystem third_party/,. mbedtls/include restore_config curl_include libplist/include libimobiledevice-glue/include libusbmuxd/include libimobiledevice/include libimobiledevice libirecovery/include libtatsu/include) tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a -lz -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
@@ -331,3 +369,46 @@ $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_iden
 test-identity: $(B)/test_device_identity
 	$(B)/test_device_identity
 .PHONY: test-identity
+
+# ---- Random guest input to every device, with sanitizers (tests/fuzz_devices.c) ----
+# RANDOM_SEED: the first seed; RANDOM_SEEDS: how many (0: until the time is up); RANDOM_OPS: operations each; RANDOM_SECS.
+# The graphics driver runs only in CI, or with HV_RANDOM_GPU=1: it uses the Mac's own GPU.
+RANDOM_SEED ?= 1
+RANDOM_SEEDS ?= 0
+RANDOM_OPS ?= 2000
+RANDOM_SECS ?= 60
+AB = $(B)/asan
+# Not alignment: guest addresses need not be aligned, arm64 takes them as they are, and the devices rely on it.
+SANITIZE = -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1
+ASAN_OBJ = $(patsubst $(B)/%,$(AB)/%,$(ENGINE) $(DEV))
+
+# As plain objects: the sanitizers' run-time uses SIMD registers, which are the guest's while this code runs.
+$(AB)/mmu.o $(AB)/window.o: $(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
+$(AB)/%.o: core/%.c core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/%.o: host/%.S | $(AB)
+	$(CC) -c $< -o $@
+# Guest RAM and the ROM come from the test, which puts inaccessible pages around them.
+$(AB)/vmapple.o: devices/vmapple.c devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -Dmmap=fuzz_mmap -Dmunmap=fuzz_munmap -c $< -o $@
+$(AB)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -c $< -o $@
+$(AB)/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
+$(AB)/fuzz_devices.o: tests/fuzz_devices.c tests/fuzz_pipelines.h devices/*.h core/*.h host/*.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -Wno-multichar -c $< -o $@
+$(AB)/fuzz_pipelines.o: tests/fuzz_pipelines.m tests/fuzz_pipelines.h | $(AB)
+	$(CC) $(CFLAGS) $(SANITIZE) -fobjc-arc -c $< -o $@
+FUZZ_OBJ = $(AB)/fuzz_devices.o $(AB)/fuzz_pipelines.o
+$(ASAN_OBJ) $(FUZZ_OBJ): $(DEFS_STAMP)
+$(AB)/fuzz_devices: $(FUZZ_OBJ) $(ASAN_OBJ)
+	$(CC) $(SANITIZE) $^ $(METAL_LIBS) -o $@
+$(AB):
+	mkdir -p $(AB)
+
+test-devices-random: $(AB)/fuzz_devices
+	$(AB)/fuzz_devices $(RANDOM_SEED) $(RANDOM_SEEDS) $(RANDOM_OPS) $(RANDOM_SECS)
+.PHONY: test-devices-random

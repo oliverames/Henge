@@ -51,7 +51,9 @@ typedef struct HvVirtio {
    modern 0x1af4:0x1040+id and may be changed afterwards. */
 void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_code, int nq, uint64_t features);
 
-/* 1 and an element if the driver made one available, 0 if not, -1 if the ring is broken. */
+/* 1 and an element if the driver made one available, 0 if not, -1 if the ring is broken. A loop that empties a
+   queue takes at most q->size elements per call: the driver can keep adding while it runs, under the device lock.
+   Nothing is lost by stopping there, as what was added since comes with a notify of its own. */
 int hv_virtq_pop(HvVirtio *v, int q, HvVirtqElem *e);
 void hv_virtq_push(HvVirtio *v, int q, const HvVirtqElem *e, uint32_t written);
 void hv_virtio_interrupt(HvVirtio *v);

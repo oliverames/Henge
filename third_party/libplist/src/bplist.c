@@ -239,7 +239,15 @@ struct bplist_data {
     uint32_t level;
     ptrarray_t* used_indexes;
     plist_err_t err;
+    uint64_t nodes_left;
+    uint64_t bytes_left;
 };
+
+/* HengeVM: every reference to an object makes a copy of it, so a small file whose objects share others can stand
+   for a huge tree. A file in which nothing is shared fits in its own object count and length; on top of that,
+   allow this much for shared ones, far more than the plists of a restore hold in all. */
+#define PLIST_MAX_SHARED_NODES 1000000
+#define PLIST_MAX_SHARED_BYTES (256 << 20)
 
 #ifdef DEBUG
 static int plist_bin_debug = 0;
@@ -658,6 +666,17 @@ static plist_t parse_uid_node(const char **bnode, uint8_t size)
     return node_create(NULL, data);
 }
 
+static int take_bytes(struct bplist_data *bplist, uint64_t size)
+{
+    if (size > bplist->bytes_left) {
+        PLIST_BIN_ERR("too much data in shared objects\n");
+        bplist->err = PLIST_ERR_PARSE;
+        return 0;
+    }
+    bplist->bytes_left -= size;
+    return 1;
+}
+
 static plist_t parse_bin_node(struct bplist_data *bplist, const char** object)
 {
     uint16_t type = 0;
@@ -782,6 +801,8 @@ static plist_t parse_bin_node(struct bplist_data *bplist, const char** object)
             PLIST_BIN_ERR("%s: BPLIST_DATA data bytes point outside of valid range\n", __func__);
             return NULL;
         }
+        if (!take_bytes(bplist, size))
+            return NULL;
         return parse_data_node(object, size);
 
     case BPLIST_STRING:
@@ -789,6 +810,8 @@ static plist_t parse_bin_node(struct bplist_data *bplist, const char** object)
             PLIST_BIN_ERR("%s: BPLIST_STRING data bytes point outside of valid range\n", __func__);
             return NULL;
         }
+        if (!take_bytes(bplist, size))
+            return NULL;
         return parse_string_node(object, size);
 
     case BPLIST_UNICODE:
@@ -800,6 +823,8 @@ static plist_t parse_bin_node(struct bplist_data *bplist, const char** object)
             PLIST_BIN_ERR("%s: BPLIST_UNICODE data bytes point outside of valid range\n", __func__);
             return NULL;
         }
+        if (!take_bytes(bplist, size*2))
+            return NULL;
         return parse_unicode_node(object, size);
 
     case BPLIST_SET:
@@ -897,6 +922,13 @@ static plist_t parse_bin_node_at_index(struct bplist_data *bplist, uint32_t node
             }
         }
     }
+
+    if (bplist->nodes_left == 0) {
+        PLIST_BIN_ERR("too many shared objects\n");
+        bplist->err = PLIST_ERR_PARSE;
+        return NULL;
+    }
+    bplist->nodes_left--;
 
     /* finally parse node */
     bplist->level++;
@@ -1005,6 +1037,8 @@ plist_err_t plist_from_bin(const char *plist_bin, uint32_t length, plist_t * pli
     bplist.level = 0;
     bplist.used_indexes = ptr_array_new(16);
     bplist.err = PLIST_ERR_SUCCESS;
+    bplist.nodes_left = num_objects + PLIST_MAX_SHARED_NODES;
+    bplist.bytes_left = (uint64_t)length + PLIST_MAX_SHARED_BYTES;
 
     if (!bplist.used_indexes) {
         PLIST_BIN_ERR("failed to create array to hold used node indexes. Out of memory?\n");

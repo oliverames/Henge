@@ -9,6 +9,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 #import <ParavirtualizedGraphics/ParavirtualizedGraphics.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -76,11 +77,11 @@ static PGMemoryMapDescriptor *memory_map(void) {
 static double attach_time;
 
 static void save_png(id<MTLTexture> tex) {
-    size_t row = (size_t)width * 4;
-    NSMutableData *px = [NSMutableData dataWithLength:row * height];
-    [tex getBytes:px.mutableBytes bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+    size_t w = tex.width, h = tex.height, row = w * 4; /* the screen may have another size by now */
+    NSMutableData *px = [NSMutableData dataWithLength:row * h];
+    [tex getBytes:px.mutableBytes bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(px.mutableBytes, width, height, 8, row, cs,
+    CGContextRef ctx = CGBitmapContextCreate(px.mutableBytes, w, h, 8, row, cs,
                                              kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGImageRef img = CGBitmapContextCreateImage(ctx);
     /* The latest frame, and one per 5 s named by seconds since start, to see when things happened. */
@@ -291,12 +292,13 @@ static void trace_display(void) {
     memcpy(prev, p, sizeof prev);
 }
 
-static void trace_data(int write, uint64_t off, uint64_t v) {
-    if (pvg_trace < 2) return;
+static void trace_data_locked(int write, uint64_t off, uint64_t v) {
     trace_display();
     if (write == 2 && devinfo_pa) {
-        uint8_t *q = hv_phys_ptr(board->m, devinfo_pa, devinfo_len ? devinfo_len : 0x400);
-        if (q) dump_hex("devinfo", devinfo_pa, q, devinfo_len ? devinfo_len : 0x400);
+        uint32_t len = devinfo_len ? devinfo_len : 0x400;
+        if (len > 0x4000) len = 0x4000; /* the page it names */
+        uint8_t *q = hv_phys_ptr(board->m, devinfo_pa, len);
+        if (q) dump_hex("devinfo", devinfo_pa, q, len);
         devinfo_pa = 0;
     }
     if (write && off == 0x101c) fifo_pa = v << 14;
@@ -394,6 +396,15 @@ static void trace_data(int write, uint64_t off, uint64_t v) {
             memcpy(root_prev, r, sizeof root_prev);
         }
     }
+}
+
+/* Called by the CPU at a register and by the framework's thread at an interrupt: one at a time, as they share the above. */
+static void trace_data(int write, uint64_t off, uint64_t v) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    if (pvg_trace < 2) return;
+    os_unfair_lock_lock(&lock);
+    trace_data_locked(write, off, v);
+    os_unfair_lock_unlock(&lock);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
@@ -496,6 +507,7 @@ int hv_pvg_attach(HvVmapple *b, const char *screenshot) {
             (void)format;
             if (board->m->log) fprintf(stderr, "hengevm: pvg: display mode %ux%u\n", size.x, size.y);
             if (size.x < 320 || size.y < 240) return; /* a pointer glyph passed off as a mode: not the screen */
+            if (size.x > 16384 || size.y > 16384) return; /* longer than Metal's textures */
             width = size.x;
             height = size.y;
         };

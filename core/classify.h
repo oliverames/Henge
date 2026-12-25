@@ -17,7 +17,7 @@ typedef enum {
     HV_INSN_SYSREG,      /* MRS, MSR (register), MSR (immediate) to PSTATE */
     HV_INSN_SYS,         /* SYS/SYSL: DC, IC, TLBI, AT */
     HV_INSN_BARRIER,     /* DSB, DMB, ISB, CLREX, SB */
-    HV_INSN_WAIT,        /* WFI, WFE, WFIT, WFET */
+    HV_INSN_WAIT,        /* WFI, WFE */
     HV_INSN_PAC,         /* PAC*, AUT*, XPAC*, PACGA: strip or no-op */
     HV_INSN_UNDEFINED,
 } HvInsnKind;

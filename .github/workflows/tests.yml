@@ -49,3 +49,17 @@ jobs:
       - name: Translation layer glue
         if: ${{ !cancelled() }}
         run: make -s test-tl-glue
+
+  random-input:
+    name: Device models on random input
+    # macos-latest, not xcode-27: this needs only a Mac with Metal, and leaves the scarcer macOS 27 machines to the tests above.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # The same seeds every time, so a failure comes from the change. Longer runs with other seeds: see the Makefile.
+      - name: Sanitizer build on fixed seeds
+        env:
+          HV_RANDOM_RACE: 0
+        run: make -s test-devices-random RANDOM_SEED=1 RANDOM_SEEDS=60 RANDOM_SECS=240

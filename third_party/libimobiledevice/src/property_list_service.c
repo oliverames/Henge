@@ -180,6 +180,9 @@ property_list_service_error_t property_list_service_send_binary_plist(property_l
  *      communication error occurs, or PROPERTY_LIST_SERVICE_E_UNKNOWN_ERROR
  *      when an unspecified error occurs.
  */
+/* HengeVM: the device chooses the length. Its plists are requests, progress and logs, kilobytes as a rule. */
+#define MAX_PACKET_LENGTH (64 << 20)
+
 static property_list_service_error_t internal_plist_receive_timeout(property_list_service_client_t client, plist_t *plist, unsigned int timeout)
 {
 	property_list_service_error_t res = PROPERTY_LIST_SERVICE_E_UNKNOWN_ERROR;
@@ -209,6 +212,10 @@ static property_list_service_error_t internal_plist_receive_timeout(property_lis
 
 	pktlen = be32toh(pktlen);
 	debug_info("%d bytes following", pktlen);
+	if (pktlen > MAX_PACKET_LENGTH) {
+		debug_info("packet of %u bytes is too large", pktlen);
+		return PROPERTY_LIST_SERVICE_E_PLIST_ERROR;
+	}
 	content = (char*)malloc(pktlen);
 	if (!content) {
 		debug_info("out of memory when allocating %d bytes", pktlen);

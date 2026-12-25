@@ -597,7 +597,10 @@ static uint32_t slot_of(int reg) {
 static void translate_copy(Emit *e, uint32_t insn) {
     uint32_t fields = hv_gpr_fields(insn);
     if (!fields) {
-        put(e, insn);
+        /* Data processing (100x and x101 in bits 28..25) always names registers: one without known
+           fields must not run, for it would use the host's own x18 and x28. */
+        if ((insn & 0x1c000000) == 0x10000000 || (insn & 0x0e000000) == 0x0a000000) put_helper(e, e->cur_pc, insn, HV_OP_UNDEF);
+        else put(e, insn);
         return;
     }
     int stolen[4] = {-1, -1, -1, -1}; /* per field: the guest register to rename, or -1 */
@@ -1601,6 +1604,15 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         put_native_sysreg(e, insn, read);
         return 1;
     case SR(3, 3, 4, 4, 0): /* FPCR */
+        if (fp_ok && !read) { /* only the bits the guest has (HV_FPCR_BITS), through x15, which is free */
+            int from = is_stolen(rt) ? 15 : rt;
+            if (from != rt) put(e, LDR_X(15, 28, slot_of(rt)));
+            put(e, 0x92702800u | (uint32_t)from << 5 | 15);     /* and x15, from, #HV_FPCR_BITS */
+            _Static_assert(HV_FPCR_BITS == 0x7ffull << 16, "the AND above");
+            put(e, (insn & ~0x1fu) | 15);
+            return 1;
+        }
+        /* fall through */
     case SR(3, 3, 4, 4, 1): /* FPSR */
         if (!fp_ok) return 0; /* traps: leave it to the helper */
         put_native_sysreg(e, insn, read);
@@ -1940,7 +1952,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     }
     case HV_INSN_WAIT:
-        if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1) put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET */
+        if (((insn >> 5) & 7) == 3) put_helper(e, pc, insn, HV_OP_WFI);
         else { /* WFE: waiting for another CPU; the helper waits for the monitored word, then the block goes on */
             put_helper(e, pc, insn, HV_OP_WFE);
             if (e->no_ijc) put_exit(e, pc + 4);
@@ -2173,21 +2185,25 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
     return 0;
 }
 
-static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
+static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t max, int nogroup);
 
-int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t avail) {
+    /* Another CPU may write these words meanwhile, and a word is looked at more than once (planned,
+       then translated, then copied): all of it works on one reading. */
+    uint32_t code[HV_MAX_BLOCK_INSNS], max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
+    for (uint32_t i = 0; i < max; i++) code[i] = __atomic_load_n(&guest[i], __ATOMIC_RELAXED);
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if (hv_knob[HV_K_GROUPS]) {
-        if (translate_emit(m, b, code, avail, 0) == 0) return 0;
+        if (translate_emit(m, b, code, max, 0) == 0) return 0;
         hv_translate_discard_slots(m);
     }
-    if (translate_emit(m, b, code, avail, 1) == 0) return 0;
+    if (translate_emit(m, b, code, max, 1) == 0) return 0;
     hv_translate_discard_slots(m);
     return -1;
 }
 
-static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
+static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t max, int nogroup) {
     Emit *e = &E;
     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
     e->w = e->hot;
@@ -2204,7 +2220,6 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
-    uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;

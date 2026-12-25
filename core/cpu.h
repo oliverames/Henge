@@ -16,7 +16,7 @@ enum HvHaltReason {
    translated code checks "same page, and the access ends in it" for any access
    of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
    be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
+   An empty entry's tags are hv_tlb_none(its place): no address that looks in that slot is near them. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
     uint64_t write_tag;
@@ -32,7 +32,11 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 
 #define HV_TLB_PAGE_BITS 14
 #define HV_TLB_ADJ 15
-#define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
+#define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves: the tags of an empty entry, but for four slots */
+/* The guest can form any 64-bit address, those just past an empty tag too. The ones past HV_TLB_INVALID look in slots
+   0x201..0x203 (a group's check starts up to 4 KB lower), so there the empty tag is this one, whose addresses look in
+   slots 0x3f..0x41. Neither can be a real read or write tag: those end in 0x3ff1. */
+#define HV_TLB_INVALID2 0x1010101010101010ull
 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB). A build can pick another size
    (-DHV_TLB_BITS=12) to weigh the table's cache footprint against more refills: each table is 32 << bits bytes. */
 #ifndef HV_TLB_BITS
@@ -322,6 +326,9 @@ enum {
 #define HV_PSTATE_DAIF   (0xfu << 6)
 #define HV_PSTATE_I      (1u << 7)
 #define HV_PSTATE_F      (1u << 6)
+/* What a guest can set in FPCR: AHP, DN, FZ, RMode, Stride, FZ16, Len. The trap enables (bits 8..12 and 15) read as
+   zero, which the architecture allows: the register is live while blocks run, so a trap would be the host's. */
+#define HV_FPCR_BITS     0x07ff0000ull
 #define HV_PSTATE_PAN    (1u << 22)
 
 /* Which TLB table accesses at this EL use (EL0 for LDTR/STTR). */
@@ -338,5 +345,12 @@ static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
+/* The tag of an empty entry at tlb[code]. */
+static inline uint64_t hv_tlb_none(uint32_t code) {
+    uint32_t slot = hv_tlb_tmajor ? code & (HV_TLB_SIZE - 1) : code >> 2;
+    return (slot & ~3u) == (0x200u & (HV_TLB_SIZE - 1)) ? HV_TLB_INVALID2 : HV_TLB_INVALID;
+}
+/* Is this the tag of an empty entry? */
+static inline int hv_tlb_is_none(uint64_t tag) { return tag == HV_TLB_INVALID || tag == HV_TLB_INVALID2; }
 
 #endif

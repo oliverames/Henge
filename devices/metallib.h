@@ -36,4 +36,9 @@ extern const HvMetallibTarget hv_metallib_ios17;
 /* As hv_metallib_relabel, for any target (tests relabel a newer macOS's libraries for the one they run on). */
 int hv_metallib_relabel_for(uint8_t *buf, size_t len, int stage, const HvMetallibTarget *t, const char **why);
 
+/* Whether a library's lists (its functions and their metadata) are whole: Metal ends the process at one that is cut
+   short or names a kind of function it does not have, and reads on for minutes at a count past the list's end. Each
+   list is read once, and nothing past len. */
+int hv_metallib_ok(const uint8_t *buf, size_t len);
+
 #endif

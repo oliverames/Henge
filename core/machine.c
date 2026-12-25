@@ -349,9 +349,11 @@ void hv_cpu_kick(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
 }
 
-/* Return tables: nothing to return to. A tag is never 0: salts are not, and no VA has their bits. */
+/* Return tables: nothing to return to. A guest return address equal to the salt has tag 0 and looks in entry 0, so that
+   one's empty tag is 4, which looks in entry 1. */
 void hv_ret_clear(HvCpu *cpu) {
     memset(cpu->ret_tab, 0, sizeof cpu->ret_tab);
+    for (int t = 0; t < HV_IJC_TABLES; t++) memcpy(cpu->ret_tab[t], &(uint64_t){4}, 8);
     cpu->ret_salt[0] = cpu->ret_salt[1] = 1ull << 48;
 }
 
@@ -597,7 +599,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
 
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
-    if (!r || !len || pa + len - r->pa > r->size) return;
+    if (!r || !len || len > r->size - (pa - r->pa)) return;
     uint64_t first = (pa - r->pa) >> HV_TLB_PAGE_BITS, last = (pa + len - 1 - r->pa) >> HV_TLB_PAGE_BITS;
     for (uint64_t pg = first; pg <= last; pg++)
         if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
@@ -613,12 +615,13 @@ HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
 
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
-    if (!r || pa + len - r->pa > r->size) return NULL;
+    if (!r || len > r->size - (pa - r->pa)) return NULL; /* pa is in r (hv_ram_lookup) */
     return r->host + (pa - r->pa);
 }
 
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
+    if (!len) return 0;
     void *p = hv_phys_ptr(m, pa, len);
     if (p) {
         memcpy(buf, p, len);
@@ -637,8 +640,9 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
 }
 
 int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
+    if (!len) return 0; /* the pages it touches are counted from its last byte */
     HvRam *r = hv_ram_lookup(m, pa);
-    if (r && pa + len - r->pa <= r->size) {
+    if (r && len <= r->size - (pa - r->pa)) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;
         uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
@@ -688,9 +692,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     if (index == 0) m->cpu = cpu;
     HvPerCpu *p = cpu->pc_state;
     /* Ids start over, so entries tagged with the old ones must go. */
-    for (int t = 0; t < HV_IJC_TABLES; t++)
-        if (p->ijc_tables_used >> t & 1) memset(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
-    p->ijc_tables_used = 0;
+    hv_ijc_empty(p, 0xffff);
     memset(p->ijc_keyed, 0, sizeof p->ijc_keyed);
     p->ijc_keyed_count = 0;
     memset(p->ijc_pages, 0, sizeof p->ijc_pages);
@@ -702,7 +704,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     hv_ret_clear(cpu);
     cpu->next_cid = 1;
     cpu->kernel_gen = 1;
-    cpu->ijc_salt[1] = 1ull << 48; /* tags of an all-zero table never match */
+    cpu->ijc_salt[1] = 1ull << 48;
     hv_ijc_switch(cpu);
     cpu->exit_routine = (uint64_t)hv_exit;
     cpu->helper_routine = (uint64_t)hv_helper_entry;

@@ -16,7 +16,7 @@ static void notify(HvVirtio *v, int q) {
     static HvVirtqElem e;
     static uint8_t frame[MAX_FRAME];
     int any = 0;
-    while (hv_virtq_pop(v, q, &e) > 0) {
+    for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
         uint32_t len = hv_virtq_read(v, &e, HDR_LEN, frame, sizeof frame);
         if (n->transmit) n->transmit(n->opaque, frame, len);
         n->tx_frames++;

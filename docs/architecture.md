@@ -107,7 +107,8 @@ macOS keys some hardware decisions off `hw.model`.
 
 `host/share.c` is a small WebDAV server, because macOS has a WebDAV client built in. The
 guest reaches it at 10.0.2.4, which the user-mode network hands to a Unix socket in the
-app's storage: no TCP port is open, so other apps on the device can't reach it. Under
+app's storage: no TCP port is open, so other apps on the device can't reach it. A symbolic
+link in the folder is followed only if it leads somewhere inside the folder. Under
 `/.henge/` it also has the clipboard and what it takes to install `tools/henge-agent.m`, a
 small helper that runs inside macOS as a LaunchAgent, mounts the folder at `~/Henge` and
 follows the clipboard. The app types the set up command but never presses Return: it can't
@@ -129,8 +130,10 @@ restore OS asks for its keys itself; the host only fetches the URL it names).
   devices/bdif.c). Requests (host to guest) carry {u32 len, u8 endpoint, u8 type}
   and the data; responses {u8 type, u8 endpoint} and the data.
 - The host side: libirecovery, usbmuxd and idevicerestore (third_party, upstream
-  sources; the boot-ROM exploit is left out) linked against host/libusb_shim.c,
-  a libusb whose one device is that port. usbmuxd sends 16 KB transfers (each
+  sources without the boot-ROM exploit, and with checks on what the guest sends,
+  marked `HengeVM:`) linked against host/libusb_shim.c, a libusb whose one device
+  is that port. What the guest has the host fetch or connect to has to be a public
+  address. usbmuxd sends 16 KB transfers (each
   request is one read on the device side), and ASR sends wait for a slow disk.
 - iOS: tools/build_ios_restore.sh builds the same stack (with libplist,
   libimobiledevice, libtatsu, libzip, mbedtls for compiling only) and

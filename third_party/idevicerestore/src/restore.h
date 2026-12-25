@@ -41,6 +41,7 @@ struct restore_client_t {
 	uint64_t protocol_version;
 	restored_client_t client;
 	plist_t build_identity;
+	int stopping; /* HengeVM: the restore is over, end the async requests */
 };
 
 int restore_check_mode(struct idevicerestore_client_t* client);
