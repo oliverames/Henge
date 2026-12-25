@@ -46,6 +46,7 @@ static int cursor_scale(const uint8_t *page, uint32_t width) {
 #endif
 }
 
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <stdatomic.h>
 #include <mach/vm_map.h>
@@ -333,31 +334,8 @@ static BOOL pixels_fit(uint64_t off, uint64_t row, uint64_t image, uint64_t w, u
     return in_range(off, need, size);
 }
 
-/* Metal ends the process on a texture size it does not take, instead of returning nil. The limits are those of Apple's
-   feature set tables: 16384 a side (32768 for 2D and cubes from Apple10 on), 2048 for 3D, 2048 slices. */
-static BOOL texture_size_ok(id<MTLDevice> device, MTLTextureDescriptor *t) {
-    NSUInteger w = t.width, h = t.height, d = t.depth, layers = t.arrayLength, most_layers = 1;
-    NSUInteger side = 16384, flat = [device supportsFamily:(MTLGPUFamily)1010] ? 32768 : 16384;
-    BOOL ok = YES;
-    switch (t.textureType) {
-    case MTLTextureType1DArray: most_layers = 2048; /* fall through */
-    case MTLTextureType1D: ok = h == 1 && d == 1; break;
-    case MTLTextureTypeTextureBuffer: side = 1u << 28; ok = h == 1 && d == 1; break;
-    case MTLTextureType3D: side = 2048; break;
-    case MTLTextureType2DArray: case MTLTextureType2DMultisampleArray: most_layers = 2048; /* fall through */
-    case MTLTextureType2D: case MTLTextureType2DMultisample: side = flat, ok = d == 1; break;
-    case MTLTextureTypeCubeArray: most_layers = 2048 / 6; /* fall through */
-    case MTLTextureTypeCube: side = flat, ok = d == 1 && w == h; break;
-    default: return NO;
-    }
-    if (!ok || !w || !h || !d || w > side || h > side || d > side || !layers || layers > most_layers) return NO;
-    NSUInteger longest = MAX(MAX(w, h), d), mips = 1;
-    while (longest >>= 1) mips++;
-    return t.mipmapLevelCount >= 1 && t.mipmapLevelCount <= mips;
-}
-
-/* Whether Metal has a pixel format of this number: it ends the process on any other. Those from 500 on, and a few before,
-   are not in its headers, but macOS uses them, for video and for wide colour. */
+/* Whether some Metal has a pixel format of this number. Those from 500 on, and a few before, are not in its headers, but
+   macOS uses them, for video and for wide colour. Which of them the GPU at hand has is in its Gpu. */
 static BOOL format_known(NSUInteger f) {
     static const uint16_t known[][2] = {
         {1, 1}, {10, 14}, {20, 20}, {22, 26}, {30, 34}, {40, 44}, {53, 55}, {60, 60}, {62, 66}, {70, 74}, {80, 81}, {84, 85}, {90, 94}, {103, 105},
@@ -375,27 +353,183 @@ static BOOL one_sample(MTLPixelFormat f) {
     return in_blocks(f) || is_422(f) || f == 26 || f == 66 || f == 116 || (f >= 500 && !(f >= 552 && f <= 556) && f != 586 && f != 587 && f < 628);
 }
 
+/* What the GPU at hand takes. Metal ends the process, instead of returning nil, on a description its device does not take,
+   and that differs between GPUs and between versions of the OS. Asked once for each device, then only read. */
+enum { FORMATS = 700, MOST_TEXTURES = 128 };
+enum { FORMAT_HERE = 1, FORMAT_COLOR = 0x10, FORMAT_DEPTH = 0x20, FORMAT_STENCIL = 0x40, FORMAT_SAMPLES = 0x100 }; /* Metal's own bits */
+typedef struct Gpu {
+    struct Gpu *next;
+    const void *device; /* kept, so that its address stays its own */
+    NSUInteger family;  /* the newest of Apple's it is of: 9 for Apple9; 0 for none */
+    NSUInteger side_1d, side_2d, side_cube, side_3d, layers, texels; /* of textures; texels: of a texture buffer */
+    NSUInteger textures, group_threads;                              /* in an argument table, in a threadgroup */
+    NSUInteger tess_factor, pixel_storage;                           /* pixel_storage: bytes of all colour targets, 0 for any */
+    NSUInteger surface_align, surface_read_align, linear_align, linear_read_align;
+    BOOL samples_array, shared_samples, shared_depth, memoryless, wide_atomics;
+    BOOL border, mirror_edge;
+    uint16_t format[FORMATS];       /* FORMAT_ bits, 0 for one it does not have */
+    uint8_t target_bytes[FORMATS], target_align[FORMATS]; /* what one takes of pixel_storage */
+} Gpu;
+
+static NSUInteger asked(id device, const char *name, NSUInteger otherwise) {
+    SEL sel = sel_registerName(name);
+    return [device respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(device, sel) ?: otherwise : otherwise;
+}
+static BOOL asked_if(id device, const char *name, BOOL otherwise) {
+    SEL sel = sel_registerName(name);
+    return [device respondsToSelector:sel] ? ((BOOL (*)(id, SEL))objc_msgSend)(device, sel) : otherwise;
+}
+
+/* The formats of a GPU, from the function that Metal's own checks use: a name, the bits above, and sizes. NO if this Metal has
+   no such function, or if it says of formats that every GPU has what cannot be. One that this GPU lacks is no reason: the
+   tables below could then have it. */
+typedef struct { const char *name; uint64_t flags, group, bytes, target_align, target_bytes, more[26]; } FormatInfo; /* more room than it fills */
+typedef FormatInfo (*FormatInfoFor)(id device, NSUInteger format);
+static BOOL formats_from_metal(Gpu *gpu, id<MTLDevice> device, FormatInfoFor info) {
+    if (!info) return NO;
+    for (NSUInteger f = 0; f < FORMATS; f++) {
+        if (f && !format_known(f)) continue;
+        FormatInfo i = info(device, f);
+        gpu->format[f] = i.flags & FORMAT_HERE ? i.flags & (FORMAT_HERE | FORMAT_COLOR | FORMAT_DEPTH | FORMAT_STENCIL | FORMAT_SAMPLES) : 0;
+        gpu->target_bytes[f] = (uint8_t)i.target_bytes, gpu->target_align[f] = (uint8_t)(i.target_align >> 8);
+        if ((f == MTLPixelFormatBGRA8Unorm && i.bytes != 4) || (f == MTLPixelFormatRGBA16Float && i.bytes != 8)) return NO;
+    }
+    if (!device.supportsBCTextureCompression)
+        for (NSUInteger f = MTLPixelFormatBC1_RGBA; f <= MTLPixelFormatBC7_RGBAUnorm_sRGB; f++) gpu->format[f] = 0;
+    const uint16_t *is = gpu->format, kind = (uint16_t)~FORMAT_SAMPLES;
+    return !is[0] && (is[MTLPixelFormatR8Unorm] & kind) == (FORMAT_HERE | FORMAT_COLOR) && (is[MTLPixelFormatBGRA8Unorm] & kind) == (FORMAT_HERE | FORMAT_COLOR) &&
+           (is[MTLPixelFormatRGBA16Float] & kind) == (FORMAT_HERE | FORMAT_COLOR) && (is[MTLPixelFormatDepth32Float] & kind) == (FORMAT_HERE | FORMAT_DEPTH) &&
+           (is[MTLPixelFormatStencil8] & kind) == (FORMAT_HERE | FORMAT_STENCIL);
+}
+/* The same without it: the family each came with, by Apple's feature set tables and, for those they do not list, by what
+   Metal says of each family. */
+static void formats_by_family(Gpu *gpu, id<MTLDevice> device) {
+    static const struct { uint16_t first, last, family; } later[] = {
+        {26, 26, 8}, {66, 66, 8}, {116, 116, 8}, {221, 236, 6}, {263, 263, 9}, {508, 510, 3}, {528, 530, 3}, {546, 548, 3}, {550, 555, 3}, {560, 560, 4},
+        {563, 575, 6}, {576, 579, 5}, {580, 585, 7}, {588, 589, 3}, {590, 599, 6}, {600, 602, 7}, {603, 606, 6}};
+    static const struct { uint16_t first, last, family; } drawn[] = { /* drawn into later than read */
+        {1, 1, 3}, {500, 507, 3}, {508, 510, 7}, {520, 527, 3}, {528, 530, 7}, {540, 545, 3}, {546, 548, 7}, {562, 562, 3}, {567, 569, 7}, {586, 589, 7}, {628, 629, 7}};
+    BOOL bc = device.supportsBCTextureCompression;
+    for (NSUInteger f = 0; f < FORMATS; f++) {
+        BOOL here = format_known(f) && gpu->family >= 2 && (f < MTLPixelFormatBC1_RGBA || f > MTLPixelFormatBC7_RGBAUnorm_sRGB || bc);
+        for (size_t i = 0; i < sizeof later / sizeof *later; i++)
+            if (f >= later[i].first && f <= later[i].last && gpu->family < later[i].family) here = NO;
+        gpu->format[f] = 0, gpu->target_bytes[f] = (uint8_t)(pixel_bytes(f) ?: 8), gpu->target_align[f] = 1;
+        if (!here) continue;
+        BOOL extended = f >= 300 && f < 400 && f != 300 && f != 315 && f != 325; /* RGBX but for the normalized and float ones */
+        BOOL depth = f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8;
+        BOOL stencil = f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatX32_Stencil8;
+        BOOL late = NO;
+        for (size_t i = 0; i < sizeof drawn / sizeof *drawn; i++) late |= f >= drawn[i].first && f <= drawn[i].last && gpu->family < drawn[i].family;
+        gpu->format[f] = FORMAT_HERE | (depth ? FORMAT_DEPTH : 0) | (stencil ? FORMAT_STENCIL : 0) |
+                         (in_blocks(f) || is_422(f) || is_depth(f) || extended || late ? 0 : FORMAT_COLOR) | (one_sample(f) || late ? 0 : FORMAT_SAMPLES);
+    }
+}
+
+static Gpu *gpu_found(id<MTLDevice> device, FormatInfoFor info) {
+    Gpu *g = calloc(1, sizeof *g);
+    if (!g) abort();
+    for (NSInteger f = 1030; f > 1000 && !g->family; f--)
+        if ([device supportsFamily:(MTLGPUFamily)f]) g->family = (NSUInteger)(f - 1000);
+    /* The numbers for a device that does not tell are those of the feature set tables */
+    NSUInteger n = g->family, side = n >= 10 ? 32768 : n >= 3 ? 16384 : 8192;
+    g->side_1d = asked(device, "maxTextureWidth1D", side);
+    g->side_2d = MIN(asked(device, "maxTextureWidth2D", side), asked(device, "maxTextureHeight2D", side));
+    g->side_cube = asked(device, "maxTextureDimensionCube", side);
+    g->side_3d = MIN(asked(device, "maxTextureWidth3D", 2048), MIN(asked(device, "maxTextureHeight3D", 2048), asked(device, "maxTextureDepth3D", 2048)));
+    g->layers = asked(device, "maxTextureLayers", 2048);
+    g->texels = asked(device, "maxTextureBufferWidth", n >= 3 ? 1u << 28 : 1u << 26);
+    NSUInteger table = n >= 6 ? 128 : n >= 4 ? 96 : 31;
+    g->textures = MIN(asked(device, "maxVertexTextures", table), MIN(asked(device, "maxFragmentTextures", table), asked(device, "maxComputeTextures", table)));
+    g->textures = MIN(g->textures, (NSUInteger)MOST_TEXTURES);
+    g->group_threads = asked(device, "maxTotalComputeThreadsPerThreadgroup", n >= 4 ? 1024 : 512);
+    g->tess_factor = MIN(asked(device, "maxTessellationFactor", n >= 5 ? 64 : 16), 64ul);
+    if (n < 3) g->tess_factor = 0;
+    g->pixel_storage = asked_if(device, "isLargeMRTSupported", NO) ? 0 : asked(device, "maxFramebufferStorageBits", n >= 4 ? 512 : 256) / 8;
+    NSUInteger align = MAX([device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm], 1ul);
+    g->surface_align = asked(device, "iosurfaceTextureAlignmentBytes", align), g->surface_read_align = asked(device, "iosurfaceReadOnlyTextureAlignmentBytes", align);
+    g->linear_align = asked(device, "deviceLinearTextureAlignmentBytes", 1), g->linear_read_align = asked(device, "deviceLinearReadOnlyTextureAlignmentBytes", 1);
+    g->samples_array = asked_if(device, "supportsTexture2DMultisampleArray", n >= 7);
+    g->shared_samples = asked_if(device, "supportsNonPrivateMSAATextures", n >= 2), g->shared_depth = asked_if(device, "supportsNonPrivateDepthStencilTextures", n >= 2);
+    g->memoryless = asked_if(device, "supportsMemorylessRenderTargets", n >= 2);
+    g->wide_atomics = asked_if(device, "supportsAtomicUlongVoidMinMax", n >= 9);
+    g->border = asked_if(device, "supportsBlackOrWhiteSamplerBorderColors", n >= 7);
+    g->mirror_edge = asked_if(device, "supportsMirrorClampToEdgeSamplerMode", YES);
+    if (!formats_from_metal(g, device, info)) formats_by_family(g, device);
+    g->device = CFBridgingRetain(device);
+    return g;
+}
+/* There is one device in a run, but for the tests' own. */
+static const Gpu *gpu_of(id<MTLDevice> device) {
+    static _Atomic(Gpu *) all;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    for (Gpu *g = atomic_load(&all); g; g = g->next)
+        if (g->device == (__bridge const void *)device) return g;
+    os_unfair_lock_lock(&lock);
+    Gpu *g = atomic_load(&all);
+    while (g && g->device != (__bridge const void *)device) g = g->next;
+    if (!g) {
+        g = gpu_found(device, (FormatInfoFor)dlsym(RTLD_DEFAULT, "MTLPixelFormatGetInfoForDevice"));
+        g->next = atomic_load(&all);
+        atomic_store(&all, g);
+    }
+    os_unfair_lock_unlock(&lock);
+    return g;
+}
+static BOOL format_is(const Gpu *gpu, NSUInteger f, uint16_t what) { return f < FORMATS && (gpu->format[f] & what) == what; }
+
+/* The largest texture of each type, and as many levels as its longest side can be halved into. */
+static BOOL texture_size_ok(const Gpu *gpu, MTLTextureDescriptor *t) {
+    NSUInteger w = t.width, h = t.height, d = t.depth, layers = t.arrayLength, most_layers = 1;
+    NSUInteger side = gpu->side_1d;
+    BOOL ok = YES;
+    switch (t.textureType) {
+    case MTLTextureType1DArray: most_layers = gpu->layers; /* fall through */
+    case MTLTextureType1D: ok = h == 1 && d == 1; break;
+    case MTLTextureTypeTextureBuffer: side = gpu->texels; ok = h == 1 && d == 1; break;
+    case MTLTextureType3D: side = gpu->side_3d; break;
+    case MTLTextureType2DArray: case MTLTextureType2DMultisampleArray: most_layers = gpu->layers; /* fall through */
+    case MTLTextureType2D: case MTLTextureType2DMultisample: side = gpu->side_2d, ok = d == 1; break;
+    case MTLTextureTypeCubeArray: most_layers = gpu->layers / 6; /* fall through */
+    case MTLTextureTypeCube: side = gpu->side_cube, ok = d == 1 && w == h; break;
+    default: return NO;
+    }
+    if (!ok || !w || !h || !d || w > side || h > side || d > side || !layers || layers > most_layers) return NO;
+    NSUInteger longest = MAX(MAX(w, h), d), mips = 1;
+    while (longest >>= 1) mips++;
+    return t.mipmapLevelCount >= 1 && t.mipmapLevelCount <= mips;
+}
+
 /* Whether Metal takes a texture description: beyond its size, the format, usage and memory it names, and what goes with
    its type. Metal ends the process on one it does not take. */
 static BOOL texture_ok(id<MTLDevice> device, MTLTextureDescriptor *t) {
     MTLPixelFormat f = t.pixelFormat;
     MTLTextureType type = t.textureType;
-    if (!format_known(f) || !texture_size_ok(device, t)) return NO;
-    if (f >= MTLPixelFormatBC1_RGBA && f <= MTLPixelFormatBC7_RGBAUnorm_sRGB && !device.supportsBCTextureCompression) return NO;
+    const Gpu *gpu = gpu_of(device);
+    if (!format_is(gpu, f, FORMAT_HERE) || !texture_size_ok(gpu, t)) return NO;
     /* The usages in the headers, and four more that Metal takes without a word. Atomics are for whole 32 and 64-bit integers. */
     if (t.usage & ~(MTLTextureUsage)0x1c03f) return NO;
-    if ((t.usage & 0x20) && f != MTLPixelFormatR32Uint && f != MTLPixelFormatR32Sint && f != MTLPixelFormatRG32Uint) return NO;
+    if ((t.usage & 0x20) && f != MTLPixelFormatR32Uint && f != MTLPixelFormatR32Sint && (f != MTLPixelFormatRG32Uint || !gpu->wide_atomics)) return NO;
     if (t.storageMode > MTLStorageModeMemoryless || t.cpuCacheMode > MTLCPUCacheModeWriteCombined) return NO;
     if (f >= MTLPixelFormatPVRTC_RGB_2BPP && f <= MTLPixelFormatPVRTC_RGBA_4BPP_sRGB && (t.width != t.height || (t.width & (t.width - 1)))) return NO;
+    if (t.storageMode == MTLStorageModeMemoryless ? !gpu->memoryless : t.storageMode != MTLStorageModePrivate && is_depth(f) && !gpu->shared_depth) return NO;
+    MTLTextureSwizzleChannels sw = t.swizzle;
+    if (gpu->family < 3 && (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen || sw.blue != MTLTextureSwizzleBlue || sw.alpha != MTLTextureSwizzleAlpha)) return NO;
     BOOL flat = in_blocks(f) || is_422(f) || is_depth(f); /* formats that need rows and columns */
     switch (type) {
     case MTLTextureType2DMultisample: case MTLTextureType2DMultisampleArray:
-        return !one_sample(f) && t.mipmapLevelCount == 1 && t.sampleCount > 1 && [device supportsTextureSampleCount:t.sampleCount];
+        if (type == MTLTextureType2DMultisampleArray && !gpu->samples_array) return NO;
+        if (t.storageMode != MTLStorageModePrivate && t.storageMode != MTLStorageModeMemoryless && !gpu->shared_samples) return NO;
+        return format_is(gpu, f, FORMAT_SAMPLES) && t.mipmapLevelCount == 1 && t.sampleCount > 1 && [device supportsTextureSampleCount:t.sampleCount];
     case MTLTextureType1D: case MTLTextureType1DArray: case MTLTextureTypeTextureBuffer:
         if (flat || t.mipmapLevelCount != 1) return NO;
         break;
     case MTLTextureType3D:
         if (is_422(f) || is_depth(f) || (f >= 160 && f < 185)) return NO; /* PVRTC, EAC and ETC2 */
+        if (f >= 185 && in_blocks(f) && gpu->family < 3) return NO; /* ASTC */
+        break;
+    case MTLTextureTypeCubeArray:
+        if (gpu->family < 4) return NO;
         break;
     default: break;
     }
@@ -430,10 +564,12 @@ static NSUInteger slices_of(id<MTLTexture> t) {
 }
 /* Whether Metal takes a view of these levels and slices of a texture, as another type and format. */
 static BOOL view_ok(id<MTLTexture> from, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices) {
-    if (!format_known(format) || (format != from.pixelFormat && view_class(format) != view_class(from.pixelFormat))) return NO;
+    const Gpu *gpu = gpu_of(from.device);
+    if (!format_is(gpu, format, FORMAT_HERE) || (format != from.pixelFormat && view_class(format) != view_class(from.pixelFormat))) return NO;
     if (from.usage == MTLTextureUsageUnknown) return NO; /* Metal has no views of a texture made without a usage */
     if (!type_group(type) || type_group(type) != type_group(from.textureType)) return NO;
-    if (type_group(type) == 3 && one_sample(format)) return NO;
+    if (type_group(type) == 3 && !format_is(gpu, format, FORMAT_SAMPLES)) return NO;
+    if (type == MTLTextureTypeCubeArray && gpu->family < 4) return NO;
     if (!levels.length || !in_range(levels.location, levels.length, from.mipmapLevelCount)) return NO;
     if (!slices.length || !in_range(slices.location, slices.length, slices_of(from))) return NO;
     switch (type) {
@@ -457,7 +593,9 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
     if (ok) {
         /* Metal aborts when asked about the 422 formats: they are as RG8, two bytes a pixel. */
         NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:is_422(t.pixelFormat) ? MTLPixelFormatRG8Unorm : t.pixelFormat];
-        ok = !align || (row % align == 0 && offset % align == 0);
+        const Gpu *gpu = gpu_of(device);
+        NSUInteger least = t.usage == MTLTextureUsageShaderRead ? gpu->linear_read_align : gpu->linear_align;
+        ok = (!align || (row % align == 0 && offset % align == 0)) && row % least == 0 && offset % least == 0;
     }
     if (!ok) {
         static int told;
@@ -467,14 +605,17 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
     return ok;
 }
 
-/* The same for a texture on a plane of an IOSurface: Metal aborts on more rows than it has, and on rows too short. */
-static BOOL iosurface_fits(IOSurfaceRef s, size_t plane, MTLTextureDescriptor *t) {
+/* The same for a texture on a plane of an IOSurface: Metal aborts on more rows than it has, and on rows too short
+   or not aligned. */
+static BOOL iosurface_fits(id<MTLDevice> device, IOSurfaceRef s, size_t plane, MTLTextureDescriptor *t) {
     if (t.textureType != MTLTextureType2D || t.mipmapLevelCount != 1 || in_blocks(t.pixelFormat) || is_depth(t.pixelFormat)) return NO;
     size_t planes = IOSurfaceGetPlaneCount(s);
     if (planes ? plane >= planes : plane) return NO;
     NSUInteger bpp = pixel_bytes(t.pixelFormat);
     size_t w = planes ? IOSurfaceGetWidthOfPlane(s, plane) : IOSurfaceGetWidth(s), row = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
     size_t h = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
+    const Gpu *gpu = gpu_of(device);
+    if (row % (t.usage == MTLTextureUsageShaderRead ? gpu->surface_read_align : gpu->surface_align)) return NO;
     return t.height <= h && t.height <= IOSurfaceGetHeight(s) && (bpp ? t.width * bpp <= row : t.width <= w);
 }
 
@@ -618,14 +759,14 @@ static MTLTextureSwizzleChannels safe_swizzle(const uint8_t *sw, const uint8_t *
     return MTLTextureSwizzleChannelsMake(sw[0], sw[1], sw[2], sw[3]);
 }
 
-/* The two serialized forms of a texture description. A pixel format Metal does not have stays 0, no format, which texture_ok
+/* The two serialized forms of a texture description. A pixel format the device does not have stays 0, no format, which texture_ok
    refuses: setting it is enough for Metal to end the process. */
-static MTLPixelFormat known_format(uint32_t f) { return format_known(f) ? (MTLPixelFormat)f : MTLPixelFormatInvalid; }
-static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
+static MTLPixelFormat device_format(id<MTLDevice> device, uint32_t f) { return format_is(gpu_of(device), f, FORMAT_HERE) ? (MTLPixelFormat)f : MTLPixelFormatInvalid; }
+static MTLTextureDescriptor *descriptor_v1(id<MTLDevice> device, const uint8_t *d) {
     MTLTextureDescriptor *t = [MTLTextureDescriptor new];
     t.textureType = (MTLTextureType)(d[0] & 0xf);
     t.usage = d[1];
-    t.pixelFormat = known_format(d[2] | (uint32_t)d[3] << 8);
+    t.pixelFormat = device_format(device, d[2] | (uint32_t)d[3] << 8);
     t.width = *(const uint32_t *)(d + 4);
     t.height = *(const uint32_t *)(d + 8);
     t.depth = *(const uint32_t *)(d + 12);
@@ -636,22 +777,71 @@ static MTLTextureDescriptor *descriptor_v1(const uint8_t *d) {
     return t;
 }
 
-static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
+static MTLTextureDescriptor *descriptor_v2(id<MTLDevice> device, const uint8_t *d) {
     MTLTextureDescriptor *t = [MTLTextureDescriptor new];
     uint32_t usage, w, h, depth;
     uint16_t mips, samples, array, options;
     memcpy(&usage, d + 3, 4), memcpy(&w, d + 7, 4), memcpy(&h, d + 11, 4), memcpy(&depth, d + 15, 4);
     memcpy(&mips, d + 19, 2), memcpy(&samples, d + 21, 2), memcpy(&array, d + 23, 2), memcpy(&options, d + 25, 2);
     t.textureType = (MTLTextureType)(d[0] & 0xf);
-    t.pixelFormat = known_format(d[1] | (uint32_t)d[2] << 8);
+    t.pixelFormat = device_format(device, d[1] | (uint32_t)d[2] << 8);
     t.usage = usage;
     t.width = w, t.height = h, t.depth = depth;
     t.mipmapLevelCount = mips, t.sampleCount = samples, t.arrayLength = array;
     descriptor_common(t, d[0], options);
     t.swizzle = safe_swizzle(d + 0x23, d, 0x27, "texture");
-    if (t.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) /* Metal aborts on a swizzled texture that is drawn or written into */
+    if ((t.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) || gpu_of(device)->family < 3) /* Metal aborts on a swizzled texture that is drawn or written into, and before Apple3 on any */
         t.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
     return t;
+}
+
+/* What a GPU's samplers lack, by the nearest it has: a border is then transparent black, and the edge is not mirrored. */
+static void fit_sampler(const Gpu *gpu, MTLSamplerDescriptor *d) {
+    if (gpu->family < 3) d.compareFunction = MTLCompareFunctionNever;
+#define FIT(mode)                                                                                                             \
+    if (!gpu->border && mode >= MTLSamplerAddressModeClampToBorderColor) mode = MTLSamplerAddressModeClampToZero;              \
+    if (!gpu->mirror_edge && mode == MTLSamplerAddressModeMirrorClampToEdge) mode = MTLSamplerAddressModeClampToEdge
+    FIT(d.sAddressMode);
+    FIT(d.tAddressMode);
+    FIT(d.rAddressMode);
+#undef FIT
+    if (!gpu->border) d.borderColor = MTLSamplerBorderColorTransparentBlack;
+}
+
+/* Whether the GPU can draw into a pipeline's targets, and divides patches or runs tiles as it asks: Metal ends the process
+   on a pipeline that names a format its device cannot draw into. */
+static BOOL targets_ok(const Gpu *gpu, MTLPixelFormat (^color)(NSUInteger i)) {
+    NSUInteger bytes = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLPixelFormat f = color(i);
+        if (f == MTLPixelFormatInvalid) continue;
+        if (!format_is(gpu, f, FORMAT_HERE | FORMAT_COLOR)) return NO;
+        NSUInteger align = MAX(gpu->target_align[f], 1);
+        bytes = (bytes + align - 1) / align * align + gpu->target_bytes[f];
+    }
+    return !gpu->pixel_storage || bytes <= gpu->pixel_storage;
+}
+static BOOL render_pipeline_ok(const Gpu *gpu, MTLRenderPipelineDescriptor *d) {
+    if (!targets_ok(gpu, ^(NSUInteger i) { return d.colorAttachments[i].pixelFormat; })) return NO;
+    MTLPixelFormat depth = d.depthAttachmentPixelFormat, stencil = d.stencilAttachmentPixelFormat;
+    if (depth && !format_is(gpu, depth, FORMAT_HERE | FORMAT_DEPTH)) return NO;
+    if (stencil && !format_is(gpu, stencil, FORMAT_HERE | FORMAT_STENCIL)) return NO;
+    /* A format with both is one texture for both */
+    if (depth && stencil && depth != stencil && (depth == MTLPixelFormatDepth32Float_Stencil8 || stencil == MTLPixelFormatDepth32Float_Stencil8)) return NO;
+    /* A vertex function that chooses the layer, with more samples than one, needs textures of both */
+    if (!gpu->samples_array && d.rasterSampleCount > 1 && asked(d.vertexFunction, "renderTargetArrayIndexType", 0)) return NO;
+    if (d.vertexFunction.patchType == MTLPatchTypeNone) return YES;
+    NSUInteger most = d.maxTessellationFactor;
+    if (!most || most > gpu->tess_factor) return NO;
+    switch (d.tessellationPartitionMode) {
+    case MTLTessellationPartitionModePow2: return !(most & (most - 1));
+    case MTLTessellationPartitionModeInteger: return YES;
+    case MTLTessellationPartitionModeFractionalOdd: case MTLTessellationPartitionModeFractionalEven: return most % 2 == 0;
+    default: return NO;
+    }
+}
+static BOOL tile_pipeline_ok(const Gpu *gpu, MTLTileRenderPipelineDescriptor *d) {
+    return gpu->family >= 4 && targets_ok(gpu, ^(NSUInteger i) { return d.colorAttachments[i].pixelFormat; });
 }
 
 @implementation HvContext
@@ -810,6 +1000,10 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     if ((tag == 0xe ? type != MTLFunctionTypeVertex : tag == 0x33 ? type != MTLFunctionTypeKernel && type != MTLFunctionTypeFragment : type != MTLFunctionTypeKernel) ||
         (fragment && fragment.functionType != MTLFunctionTypeFragment)) {
         [self complain:[NSString stringWithFormat:@"pipeline %u with a function of another stage", tag]];
+        return nil;
+    }
+    if (tag == 0xe ? !render_pipeline_ok(gpu_of(device), descriptor) : tag == 0x33 && !tile_pipeline_ok(gpu_of(device), descriptor)) {
+        [self complain:[NSString stringWithFormat:@"pipeline %u is not possible on this GPU", tag]];
         return nil;
     }
     return descriptor;
@@ -1068,6 +1262,7 @@ static unsigned long long archive_cap(void) {
             [self complain:@"sampler description out of range"];
             return nil;
         }
+        fit_sampler(gpu_of(device), d);
         id s = [device newSamplerStateWithDescriptor:d];
         if (!s) [self complain:@"sampler failed"];
         return s;
@@ -1194,7 +1389,7 @@ enum { MOST_LINKS = 16 };
     memcpy(desc, rec + 12, MIN(size - at_rec - 12, (uint32_t)sizeof desc));
     if (!(o->tex_layout = malloc(table ? table : 1))) return;
     memcpy(o->tex_layout, layout + 0x18, table);
-    MTLTextureDescriptor *t = v2 ? descriptor_v2(desc) : descriptor_v1(desc);
+    MTLTextureDescriptor *t = v2 ? descriptor_v2(device, desc) : descriptor_v1(device, desc);
     t.storageMode = MTLStorageModePrivate;
     t.usage |= MTLTextureUsageShaderRead;
     if (![self textureOK:t]) return;
@@ -1210,7 +1405,7 @@ enum { MOST_LINKS = 16 };
     if (hv_pvg_lite_task_read(lite, task, at, &h, MIN(size, (uint32_t)sizeof h))) return;
     if (h.tag == 0x34 || h.tag == 0x14 || h.tag == 1) { /* no guest memory at all: {tag, size, ref, description} */
         const uint8_t *desc = (const uint8_t *)&h.buffer;
-        MTLTextureDescriptor *t = h.tag == 0x34 ? descriptor_v2(desc) : descriptor_v1(desc);
+        MTLTextureDescriptor *t = h.tag == 0x34 ? descriptor_v2(device, desc) : descriptor_v1(device, desc);
         t.storageMode = MTLStorageModePrivate;
         if (![self textureOK:t]) return;
         o->object = [device newTextureWithDescriptor:t];
@@ -1223,9 +1418,9 @@ enum { MOST_LINKS = 16 };
         memcpy(&offset, desc + (h.tag == 0x38 ? 0x2c : 0x24), 8);
         HvObject *parent = [self parentOf:o ref:h.buffer kind:KIND_HEAP task:task];
         id<MTLHeap> heap = parent ? parent->object : nil;
-        MTLTextureDescriptor *t = h.tag == 0x38 ? descriptor_v2(desc) : descriptor_v1(desc);
-        if (![self textureOK:t]) return;
+        MTLTextureDescriptor *t = h.tag == 0x38 ? descriptor_v2(device, desc) : descriptor_v1(device, desc);
         t.resourceOptions = heap ? heap.resourceOptions : MTLResourceStorageModePrivate;
+        if (![self textureOK:t]) return;
         o->object = [heap newTextureWithDescriptor:t offset:(NSUInteger)offset];
         if (!o->object) {
             [self complain:[NSString stringWithFormat:@"heap texture format %lu %lux%lu at %llu of ref %u failed", (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height, offset, h.buffer]];
@@ -1250,7 +1445,7 @@ enum { MOST_LINKS = 16 };
             return;
         }
         if (h.tag == 7) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format];
-        else if (h.tag == 8) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices];
+        else if (h.tag == 8 || gpu_of(device)->family < 3) o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices];
         else o->object = [from newTextureViewWithPixelFormat:(MTLPixelFormat)v.format textureType:type levels:levels slices:slices
                                                      swizzle:safe_swizzle(v.swizzle, (const uint8_t *)&v, sizeof v, "view")];
         if (!o->object) [self complain:[NSString stringWithFormat:@"view tag %u of format %lu as %u failed", h.tag, (unsigned long)from.pixelFormat, v.format]];
@@ -1267,7 +1462,7 @@ enum { MOST_LINKS = 16 };
     HvObject *b = [self parentOf:o ref:h.buffer kind:KIND_BUFFER task:task];
     id<MTLBuffer> buffer = b ? b->object : nil;
     if (!buffer) { [self complain:@"linear texture without a buffer"]; return; }
-    MTLTextureDescriptor *t = h.tag == 0x37 ? descriptor_v2(h.d) : descriptor_v1(h.d);
+    MTLTextureDescriptor *t = h.tag == 0x37 ? descriptor_v2(device, h.d) : descriptor_v1(device, h.d);
     t.resourceOptions = buffer.resourceOptions;
     set_framebuffer_only(t, NO);
     t.usage |= MTLTextureUsageShaderRead;
@@ -1679,7 +1874,7 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
         for (int i = 0; i < 64; i += 4) fprintf(stderr, " %08x", *(uint32_t *)(h.d + i));
         fprintf(stderr, "\n");
     }
-    MTLTextureDescriptor *t = h.tag == 0x39 ? descriptor_v2(h.d) : descriptor_v1(h.d);
+    MTLTextureDescriptor *t = h.tag == 0x39 ? descriptor_v2(device, h.d) : descriptor_v1(device, h.d);
     if (![self textureOK:t]) return;
     if (!surface) surface = [self newSurface:h.mapping];
     if (!surface) return;
@@ -1735,11 +1930,11 @@ static uint32_t surface_page_entry(HvPvgLite *lite, uint32_t list, uint64_t n, u
         if (told++ < 8) fprintf(stderr, "hengevm: pvg-metal: surface %llu: texture %lux%lu format %lu on plane %u\n", h.mapping,
                                 (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, plane);
     }
-    if (surface->iosurface && iosurface_fits(surface->iosurface, plane, t)) {
+    if (surface->iosurface && iosurface_fits(device, surface->iosurface, plane, t)) {
         o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
         if (!o->object) { /* video formats cannot be drawn into */
             t.usage = MTLTextureUsageShaderRead;
-            o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
+            if (iosurface_fits(device, surface->iosurface, plane, t)) o->object = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:plane];
         }
     }
     else if (!surface->iosurface && linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
@@ -2012,6 +2207,7 @@ static BOOL place_ok(id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUIn
     }
     if (d.renderTargetWidth > w) d.renderTargetWidth = w;
     if (d.renderTargetHeight > h) d.renderTargetHeight = h;
+    if (gpu_of(device)->family < 5) layers = 0; /* Metal ends the process on any: the pass draws into the first alone */
     if (d.renderTargetArrayLength > layers) d.renderTargetArrayLength = layers;
     if (d.defaultRasterSampleCount && ![device supportsTextureSampleCount:d.defaultRasterSampleCount]) return NO;
     NSUInteger tw = d.tileWidth, th = d.tileHeight;
@@ -2165,9 +2361,13 @@ static BOOL place_ok(id<MTLTexture> t, NSUInteger level, NSUInteger slice, NSUIn
     else [(id<MTLComputeCommandEncoder>)e useHeaps:list count:have];
 }
 
-/* Metal's argument tables, the same on every GPU (feature set tables), and threadgroup memory's, with 31 places as buffers
-   have. Its driver writes at the index it is given. */
-enum { MOST_BUFFERS = 31, MOST_TEXTURES = 128, MOST_SAMPLERS = 16, MOST_VIEWPORTS = 16 };
+/* Metal's argument tables, the same on every GPU (feature set tables) but for the textures', and threadgroup memory's, with 31
+   places as buffers have. Its driver writes at the index it is given. */
+enum { MOST_BUFFERS = 31, MOST_SAMPLERS = 16, MOST_VIEWPORTS = 16 };
+/* Of count textures from index on, those that the GPU's table has room for. */
+static uint32_t textures_that_fit(const Gpu *gpu, uint32_t index, uint32_t count) {
+    return index >= gpu->textures ? 0 : (uint32_t)MIN(count, gpu->textures - index);
+}
 
 /* Whether a draw's primitive and index type are ones Metal has: they are looked up in tables. */
 static BOOL draw_ok(uint32_t tag, Rec r) {
@@ -2198,10 +2398,11 @@ static BOOL patches_ok(uint32_t points, id<MTLBuffer> numbers, uint64_t off, uin
 }
 /* The largest tile is 32x32 (passOK). */
 static BOOL tile_threads_ok(MTLSize s) { return s.width - 1 < 32 && s.height - 1 < 32 && s.depth == 1; }
-/* Threads in a threadgroup: some, and no more than the largest of any Apple GPU. Fewer than that can be too many for a pipeline,
-   which is for the GPU to say. */
-static BOOL group_ok(MTLSize s) {
-    return s.width - 1 < 1024 && s.height - 1 < 1024 && s.depth - 1 < 1024 && s.width * s.height * s.depth <= 1024;
+/* Threads in a threadgroup: some, and no more than the GPU's largest. Fewer than that can be too many for a pipeline, which is
+   for the GPU to say. */
+static BOOL group_ok(const Gpu *gpu, MTLSize s) {
+    NSUInteger most = gpu->group_threads;
+    return s.width - 1 < most && s.height - 1 < most && s.depth - 1 < most && s.width * s.height <= most && s.width * s.height * s.depth <= most;
 }
 
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
@@ -2271,8 +2472,9 @@ static BOOL group_ok(MTLSize s) {
     case 114: case 161: { /* fragment, tile textures */
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        __unsafe_unretained id<MTLTexture> items[128];
-        id strong[128];
+        if (!(count = textures_that_fit(gpu_of(device), index, count))) break;
+        __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
+        id strong[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++) {
             strong[i] = [self get:U32(8 + i * 4) kind:KIND_TEXTURE task:task];
             items[i] = strong[i];
@@ -2353,8 +2555,9 @@ static BOOL group_ok(MTLSize s) {
     case 129: { /* vertex textures: {index, count}, refs */
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        __unsafe_unretained id<MTLTexture> items[128];
-        id strong[128];
+        if (!(count = textures_that_fit(gpu_of(device), index, count))) break;
+        __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
+        id strong[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++) {
             strong[i] = [self get:U32(8 + i * 4) kind:KIND_TEXTURE task:task];
             items[i] = strong[i];
@@ -2681,8 +2884,9 @@ outside:
     case 206: {
         uint32_t index = U32(0), count = U32(4);
         if (!in_range(index, count, MOST_TEXTURES) || r.size < 8 + count * 4ull) break;
-        __unsafe_unretained id<MTLTexture> items[128];
-        id strong[128];
+        if (!(count = textures_that_fit(gpu_of(device), index, count))) break;
+        __unsafe_unretained id<MTLTexture> items[MOST_TEXTURES];
+        id strong[MOST_TEXTURES];
         for (uint32_t i = 0; i < count; i++) {
             strong[i] = [self get:U32(8 + i * 4) kind:KIND_TEXTURE task:task];
             items[i] = strong[i];
@@ -2714,7 +2918,7 @@ outside:
         memcpy(&a, r.p, sizeof a), memcpy(&b, r.p + sizeof a, sizeof b);
         if (tracing) fprintf(stderr, "trace:  dispatch %u %lux%lux%lu by %lux%lux%lu\n", tag, (unsigned long)a.width, (unsigned long)a.height,
                              (unsigned long)a.depth, (unsigned long)b.width, (unsigned long)b.height, (unsigned long)b.depth);
-        if (!group_ok(b)) { [self complain:@"dispatch with a threadgroup out of range skipped"]; break; }
+        if (!group_ok(gpu_of(device), b)) { [self complain:@"dispatch with a threadgroup out of range skipped"]; break; }
         if (tag == 200) [e dispatchThreadgroups:a threadsPerThreadgroup:b];
         else [e dispatchThreads:a threadsPerThreadgroup:b];
         break;
@@ -2844,7 +3048,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     uint64_t off = U64(8);
     if (tag == 451 || tag == 469) { /* how big a texture would be in a heap: {description, buffer ref, offset} */
         uint32_t at = tag == 451 ? 0x20 : 0x28;
-        MTLTextureDescriptor *t = tag == 451 ? descriptor_v1(r.p) : descriptor_v2(r.p);
+        MTLTextureDescriptor *t = tag == 451 ? descriptor_v1(device, r.p) : descriptor_v2(device, r.p);
         HvObject *to = [self object:U32(at) task:task];
         if (to) refresh_pages(self, task, to);
         uint64_t where = U64(at + 4);
@@ -2927,8 +3131,8 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     dispatch_group_enter(completions);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.error) {
-            self->failed++;
-            fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
+            uint64_t n = ++self->failed; /* one that fails can have every later one refused: the 1st, 2nd, 4th... are told */
+            if (!(n & (n - 1))) fprintf(stderr, "hengevm: pvg-metal: command buffer: %s (%llu failed)\n", done.error.localizedDescription.UTF8String, n);
         }
         if (complete) hv_pvg_lite_complete(l, ch, stamp);
         atomic_fetch_sub(&self->inflight, 1);

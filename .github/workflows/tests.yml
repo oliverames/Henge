@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The same seeds every time, so a failure comes from the change. Longer runs with other seeds are for a Mac at hand.
+      # The same seeds every time, so a failure comes from the change. Longer runs with other seeds: see the Makefile.
       - name: Sanitizer build on fixed seeds
         env:
           HV_RANDOM_RACE: 0

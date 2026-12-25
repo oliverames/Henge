@@ -8,6 +8,9 @@
      HV_RANDOM_RACE=0      no second thread changing guest memory under the devices, and device work is waited for, so a
                            seed does the same thing again (timers and the GPU's own timing apart)
      HV_RANDOM_ONLY=a,b    only these drivers: mmio virtio xhci pvg bdif aes metallib tick host gic
+     HV_RANDOM_GPU=1       also the graphics driver, pvg, outside CI. It uses the Mac's own GPU, so run it only on a Mac that
+                           nobody is using. Without this and without CI in the environment, pvg is left out and nothing
+                           here uses Metal
      HV_RANDOM_VERBOSE=1   the devices' messages as they come; otherwise the last of them, after a failure
      HV_RANDOM_STALL=N     seconds without progress that count as a hang (default 30)
 
@@ -75,7 +78,15 @@ static void on_death(void) {
     static char tail[4096];
     off_t size = lseek(log_fd, 0, SEEK_END), from = size > (off_t)sizeof tail ? size - (off_t)sizeof tail : 0;
     ssize_t n = pread(log_fd, tail, sizeof tail, from);
-    if (n > 0) say("last messages:\n"), write(report_fd, tail, (size_t)n);
+    if (n <= 0) return;
+    say("last messages:\n"), write(report_fd, tail, (size_t)n);
+    /* Metal's reason for ending the process, again at the very end: it is several lines, the last ones it wrote */
+    char *why = NULL;
+    for (char *at = tail; (at = memmem(at, (size_t)(tail + n - at), "failed assertion", 16)); at++) why = at;
+    if (!why) return;
+    while (why > tail && why[-1] != '\n') why--;
+    size_t rest = (size_t)(tail + n - why);
+    say("\nstopped by: "), write(report_fd, why, rest < 600 ? rest : 600), say("\n");
 }
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9; }
@@ -967,7 +978,7 @@ static void bind_list(Bytes *o, uint32_t task, uint32_t tag, enum Kind a, enum K
     call_end(o, c);
 }
 
-/* A draw, its counts always small: the GPU is real, and other programs use it. */
+/* A draw, its counts small: the GPU is real, and other programs use it. */
 static void draw_call(Bytes *o, uint32_t task) {
     uint32_t tag = below(22), primitive = below(5), n = below(7), of = 1 + below(2), wide = below(2), c;
     if (tag > 19) tag = tag == 20 ? 155 : 162;
@@ -996,7 +1007,12 @@ static void draw_call(Bytes *o, uint32_t task) {
         for (int i = 0; i < 6; i++) b64(o, mostly(i < 3 ? 0 : i < 5 ? 16 : 1));
         break;
     /* Indirect draws, 16 to 19, name no buffer: their counts would be any bytes, too much for a GPU that others use. */
-    default: for (int i = 0; i < 16; i++) b32(o, i < 4 && !(i & 1) ? below(3) : 0); break;
+    default:
+        for (int i = 0; i < 16; i++) {
+            uint32_t v = i < 4 && !(i & 1) ? below(3) : 0;
+            b32(o, tag == 16 && !i ? 0 : v); /* 16 has its buffer first, and objects 1 and 2 can be one */
+        }
+        break;
     }
     call_end(o, c);
 }
@@ -1584,6 +1600,16 @@ int main(int argc, char **argv) {
     uint64_t first = option(argc, argv, 1, 1), count = option(argc, argv, 2, 0), ops = option(argc, argv, 3, 2000), seconds = option(argc, argv, 4, 60);
     const char *e = getenv("HV_RANDOM_RACE"), *only = getenv("HV_RANDOM_ONLY"), *dir = getenv("HV_TEST_WORK");
     race = !(e && !strcmp(e, "0"));
+    const char *ci = getenv("CI"), *gpu = getenv("HV_RANDOM_GPU");
+    int graphics = (ci && *ci) || (gpu && !strcmp(gpu, "1"));
+    if (!graphics) {
+        int asked = only && strstr(only, "pvg");
+        printf("fuzz_devices: %s: it uses this Mac's own GPU. HV_RANDOM_GPU=1 runs it, on a Mac that nobody is using.\n",
+               asked ? "pvg is not run here" : "without pvg");
+        fflush(stdout);
+        if (asked) return 1;
+        setenv("HV_PVG_NO_METAL", "1", 1); /* the other drivers write to any register, the graphics device's too */
+    }
     if (!dir || !*dir) dir = getenv("TMPDIR");
     if (!dir || !*dir) dir = "/tmp";
 
@@ -1632,8 +1658,10 @@ int main(int argc, char **argv) {
     }
 
     static const uint32_t refs[FUZZ_FUNCTIONS] = {F_REF, F_REF + 1, F_REF + 2, F_REF + 3, F_REF + 4};
-    if (fuzz_pipelines_make(&pipelines, refs)) say("fuzz_devices: no pipelines from this Metal: draws and dispatches are not reached\n");
-    else fuzz_pipelines_only(&pipelines);
+    if (graphics) {
+        if (fuzz_pipelines_make(&pipelines, refs)) say("fuzz_devices: no pipelines from this Metal: draws and dispatches are not reached\n");
+        else fuzz_pipelines_only(&pipelines);
+    }
 
     double start = now(), stall = getenv("HV_RANDOM_STALL") ? atof(getenv("HV_RANDOM_STALL")) : 30;
     pthread_t dog, other;
@@ -1643,6 +1671,7 @@ int main(int argc, char **argv) {
     uint32_t weight[COUNT(drivers)], total = 0;
     for (size_t i = 0; i < COUNT(drivers); i++) {
         const char *at = only ? strstr(only, drivers[i].name) : "";
+        if (!graphics && drivers[i].run == op_pvg) at = NULL;
         total += weight[i] = at ? drivers[i].weight : 0;
     }
     if (!total) {

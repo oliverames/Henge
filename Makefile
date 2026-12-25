@@ -372,6 +372,7 @@ test-identity: $(B)/test_device_identity
 
 # ---- Random guest input to every device, with sanitizers (tests/fuzz_devices.c) ----
 # RANDOM_SEED: the first seed; RANDOM_SEEDS: how many (0: until the time is up); RANDOM_OPS: operations each; RANDOM_SECS.
+# The graphics driver runs only in CI, or with HV_RANDOM_GPU=1: it uses the Mac's own GPU.
 RANDOM_SEED ?= 1
 RANDOM_SEEDS ?= 0
 RANDOM_OPS ?= 2000
