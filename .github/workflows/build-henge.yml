@@ -19,10 +19,6 @@ on:
 
 env:
   HUSK: ${{ github.workspace }}/Husk
-  # The Makefile takes its slirp headers from IOS_DEPS, not HUSK:
-  #   IOS_DEPS ?= $(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot
-  # (HUSK is only read by ios/scripts/fetch_deps.sh.)
-  IOS_DEPS: ${{ github.workspace }}/Husk/build/ios-arm64/sysroot
 
 jobs:
   build:
@@ -48,7 +44,8 @@ jobs:
       # fetch_deps.sh copies prebuilt pieces out of a BUILT Husk checkout:
       # StikJIT.xcframework (vendored in Husk's repo, comes with checkout),
       # libhusk_rppairing.a (scripts/build_rppairing_ios.sh) and the
-      # libslirp/glib/intl/pcre2 static libs (scripts/build_ios.sh).
+      # glib/intl/pcre2 static libs (scripts/build_ios.sh), and builds libslirp
+      # against them (build_slirp.sh).
       - name: Check out Husk
         uses: actions/checkout@v4
         with:
@@ -79,20 +76,19 @@ jobs:
         working-directory: Husk
         run: bash scripts/fetch_sources.sh
 
-      # Henge only needs these three sysroot pieces: libffi (a glib dep),
-      # glib (whose meson subprojects also produce libpcre2-8 and libintl),
-      # and libslirp (the guest network). Skip Husk's pixman/libucontext/qemu
+      # Henge only needs these two sysroot pieces: libffi (a glib dep) and
+      # glib (whose meson subprojects also produce libpcre2-8 and libintl). Skip Husk's pixman/libucontext/qemu
       # stages entirely: that's the Android emulator, minutes instead of an
       # hour-plus.
       - name: Build the iOS libraries Henge needs
         working-directory: Husk
-        run: bash scripts/build_ios.sh libffi glib libslirp
+        run: bash scripts/build_ios.sh libffi glib
 
       - name: Build Husk's on-device pairing library
         working-directory: Husk
         run: bash scripts/build_rppairing_ios.sh
 
-      - name: Copy prebuilt deps into Henge
+      - name: Copy prebuilt deps into Henge and build libslirp
         working-directory: Henge
         run: zsh ios/scripts/fetch_deps.sh
 
