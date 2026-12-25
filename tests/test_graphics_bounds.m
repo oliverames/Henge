@@ -603,6 +603,14 @@ static void test_formats(HvReplay *r) {
         }
         for (uint32_t f = FORMATS; f <= 0xffff; f += 97) CHECK(!format_is(gpu, f, FORMAT_HERE), "format %u", f);
     }
+    /* The tables by themselves: how many formats each family has, can draw into and takes samples of, without the BC ones */
+    static const struct { uint32_t here, color, samples; } counts[] = {{150, 57, 70}, {167, 87, 75}, {168, 88, 75}, {172, 92, 75}, {215, 116, 75}, {224, 143, 79}, {227, 146, 79}, {227, 146, 79}};
+    for (uint32_t i = 0; i < sizeof counts / sizeof *counts; i++) {
+        Gpu *gpu = gpu_found((id)other_gpu(r, 2 + (NSInteger)i, @{@"supportsBCTextureCompression": @NO}, nil), NULL);
+        uint32_t here = 0, color = 0, samples = 0;
+        for (uint32_t f = 0; f < FORMATS; f++) here += format_is(gpu, f, FORMAT_HERE), color += format_is(gpu, f, FORMAT_COLOR), samples += format_is(gpu, f, FORMAT_SAMPLES);
+        CHECK(here == counts[i].here && color == counts[i].color && samples == counts[i].samples, "the tables for Apple%u have %u formats, %u to draw into and %u with samples", 2 + i, here, color, samples);
+    }
     /* What macOS draws with is on every GPU it can be drawn on */
     static const uint16_t plain[] = {1, 10, 13, 20, 23, 25, 30, 53, 55, 60, 65, 70, 71, 73, 80, 81, 90, 92, 94, 103, 105, 110, 112, 115, 123, 125, 252, 253, 260};
     for (uint32_t i = 0; i < sizeof plain / sizeof *plain; i++)
@@ -651,20 +659,81 @@ static void test_other_gpus(HvReplay *r) {
     printf("other GPUs: ok, %u descriptions taken, %u refused\n", taken, refused);
 }
 
+/* A texture as one of another GPU's, and of another format */
+@interface OtherTexture : NSObject {
+@public
+    id real, device;
+    MTLPixelFormat format;
+}
+@end
+@implementation OtherTexture
+- (id)device { return device; }
+- (MTLPixelFormat)pixelFormat { return format; }
+- (id)forwardingTargetForSelector:(SEL)sel { return real; }
+@end
+
+/* What goes by the GPU besides a texture's own format: the order of its channels, its rows on a buffer, and its views */
+static void test_other_uses(HvReplay *r) {
+    for (NSInteger family = 2; family <= 4; family++) {
+        id<MTLDevice> d = (id)other_gpu(r, family, nil, nil);
+        for (uint32_t usage = 1; usage <= 5; usage += 4) { /* to be read, and to be drawn into too */
+            uint8_t record[0x27] = {2, 80};
+            uint16_t rest[4] = {1, 1, 1, 2 << 4};
+            w32(record + 3, usage), w32(record + 7, 16), w32(record + 11, 16), w32(record + 15, 1), memcpy(record + 19, rest, 8), memcpy(record + 0x23, (uint8_t[]){5, 4, 3, 2}, 4);
+            MTLTextureDescriptor *t = descriptor_v2(d, record);
+            BOOL turned = t.swizzle.red == MTLTextureSwizzleAlpha && t.swizzle.alpha == MTLTextureSwizzleRed;
+            CHECK(turned == (family >= 3 && usage == 1), "channels in another order on Apple%ld, usage %u", (long)family, usage);
+            CHECK(texture_ok(d, t), "no texture on Apple%ld, usage %u", (long)family, usage);
+            t.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleAlpha, MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed);
+            CHECK(usage != 1 || texture_ok(d, t) == (family >= 3), "a texture with its channels in another order on Apple%ld", (long)family);
+        }
+    }
+    id<MTLDevice> strict = (id)other_gpu(r, 9, @{@"minimumLinearTextureAlignmentForPixelFormat:": @16, @"deviceLinearTextureAlignmentBytes": @64, @"deviceLinearReadOnlyTextureAlignmentBytes": @32}, nil);
+    for (int read = 0; read < 2; read++) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:4 mipmapped:NO];
+        t.usage = read ? MTLTextureUsageShaderRead : MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, t.storageMode = MTLStorageModeShared;
+        for (uint64_t at = 0; at <= 128; at += 8) {
+            BOOL ok = at % (read ? 32 : 64) == 0;
+            CHECK(linear_texture_fits(strict, t, 0, 256 + at, 1 << 16) == ok, "a texture on rows of %llu bytes", 256 + at);
+            CHECK(linear_texture_fits(strict, t, at, 256, 1 << 16) == ok, "a texture %llu bytes into a buffer", at);
+        }
+    }
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+    t.usage = MTLTextureUsageShaderRead;
+    OtherTexture *from = [OtherTexture new];
+    from->real = [r->device newTextureWithDescriptor:t];
+    CHECK(from->real, "no texture");
+    for (NSInteger family = 0; family <= 9; family += 3) {
+        from->device = other_gpu(r, family, nil, nil);
+        unsigned lacks = 0;
+        for (uint32_t f = 1; f < FORMATS; f++) {
+            BOOL has = format_is(gpu_of(from->device), f, FORMAT_HERE);
+            from->format = (MTLPixelFormat)f, lacks += format_known(f) && !has;
+            CHECK(view_ok((id)from, (MTLPixelFormat)f, MTLTextureType2D, NSMakeRange(0, 1), NSMakeRange(0, 1)) == has, "a view of format %u on Apple%ld", f, (long)family);
+        }
+        CHECK(family || lacks, "a GPU of no family has every format");
+    }
+    puts("other uses: ok");
+}
+
 /* The same, by way of the guest's records: a format this machine has and the replay's device has not */
 static void test_other_records(HvReplay *r) {
     enum { HEAP = 70, BUFFER = 71 };
     id<MTLDevice> real = r->device;
-    const Gpu *here = gpu_of(real), *least = gpu_of((id)other_gpu(r, 2, nil, nil));
-    uint16_t format = 1;
-    while (format < FORMATS && !(format_is(here, format, FORMAT_HERE) && !format_is(least, format, FORMAT_HERE) && pixel_bytes((MTLPixelFormat)format))) format++;
+    const Gpu *here = gpu_of(real);
+    uint16_t format = FORMATS;
+    NSInteger least = 4;
+    while (format == FORMATS && (least -= 2) >= 0) { /* a virtual GPU may have no more formats than Apple2: then one of no family, which has none */
+        const Gpu *gpu = gpu_of((id)other_gpu(r, least, nil, nil));
+        for (format = 1; format < FORMATS && !(format_is(here, format, FORMAT_HERE) && !format_is(gpu, format, FORMAT_HERE) && pixel_bytes((MTLPixelFormat)format));) format++;
+    }
+    CHECK(format < FORMATS, "no format that another GPU lacks");
     for (int lacks = 0; lacks < 2; lacks++) {
-        if (format == FORMATS) { puts("records for another GPU: textures skipped, this one has no more formats than the least"); break; }
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.size = 1 << 20, hd.storageMode = MTLStorageModePrivate, hd.type = MTLHeapTypePlacement;
         put_object(r, HEAP, [real newHeapWithDescriptor:hd]);
         put_object(r, BUFFER, [real newBufferWithLength:1 << 16 options:MTLResourceStorageModeShared]);
-        r->device = (id)other_gpu(r, lacks ? 2 : (NSInteger)here->family, nil, nil);
+        r->device = (id)other_gpu(r, lacks ? least : (NSInteger)here->family, nil, nil);
         /* No memory of its own, in a heap, in a heap that is not there, over a buffer: where the description is */
         static const struct { uint32_t tag, from, at; } records[] = {{1, 0, 12}, {0x15, HEAP, 16}, {0x15, 99, 16}, {9, BUFFER, 32}};
         for (uint32_t i = 0; i < sizeof records / sizeof *records; i++) {
@@ -708,6 +777,19 @@ static void test_other_records(HvReplay *r) {
     puts("records for another GPU: ok");
 }
 
+/* Keeps the last description of a sampler it was given */
+@interface NotedSamplers : OtherGPU {
+@public
+    MTLSamplerDescriptor *last;
+}
+@end
+@implementation NotedSamplers
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
+    last = [d copy];
+    return [NSObject new];
+}
+@end
+
 /* Samplers of a GPU without borders, and pipelines' targets, patches and tiles */
 static void test_other_states(HvReplay *r) {
     const Gpu *bare = gpu_of((id)other_gpu(r, 2, @{@"supportsBlackOrWhiteSamplerBorderColors": @NO, @"supportsMirrorClampToEdgeSamplerMode": @NO}, nil));
@@ -722,6 +804,17 @@ static void test_other_states(HvReplay *r) {
         CHECK(d.sAddressMode == modes[i] && d.tAddressMode == modes[i] && d.rAddressMode == modes[i] && d.borderColor == MTLSamplerBorderColorTransparentBlack && d.compareFunction == MTLCompareFunctionNever,
               "address mode %u is %lu", i, (unsigned long)d.sAddressMode);
     }
+    /* By way of a record: {3, size, ref, bits, least and most detailed level}, here with a border on every side and a comparison */
+    NotedSamplers *noted = [NotedSamplers new];
+    id<MTLDevice> device = r->device;
+    noted->real = device, noted->family = 2, noted->says = @{@"supportsBlackOrWhiteSamplerBorderColors": @NO, @"supportsMirrorClampToEdgeSamplerMode": @NO};
+    uint8_t *p = at_page(P_RECORDS) + 0x800;
+    memset(p, 0, 256), w32(p, 3), w64(p + 12, 1ull << 5 | 5ull << 8 | 5ull << 12 | 5ull << 16 | 2ull << 20 | 1ull << 31);
+    r->device = (id)noted;
+    CHECK([r makeSerialized:(uint64_t)(p - mem) length:28 task:TASK], "no sampler from a record");
+    r->device = device;
+    CHECK(noted->last.sAddressMode == 4 && noted->last.tAddressMode == 4 && noted->last.rAddressMode == 4 && noted->last.borderColor == MTLSamplerBorderColorTransparentBlack &&
+          noted->last.compareFunction == MTLCompareFunctionNever, "a record's sampler asks for what the GPU has not");
     /* Colour, depth and stencil */
     for (uint32_t f = 1; f < FORMATS; f++) {
         const Gpu *gpu = gpu_of(r->device);
@@ -1532,7 +1625,7 @@ int main(void) {
         HvReplay *r = (__bridge HvReplay *)m;
         shares_pages = [r->device newBufferWithBytesNoCopy:mem length:PAGE options:MTLResourceStorageModeShared deallocator:nil] != nil;
         void (*const tests[])(HvReplay *) = {test_short_records, test_short_pass, test_serialized, test_texture_record, test_object_lengths, test_info_offsets,
-                                             test_info_mapping, test_paging, test_copies, test_surface_sizes, test_texture_sides, test_formats, test_other_gpus, test_other_records, test_other_states, test_display_textures, test_kinds, test_draws, test_pipelines, test_continued, test_places, test_passes, test_descriptions,
+                                             test_info_mapping, test_paging, test_copies, test_surface_sizes, test_texture_sides, test_formats, test_other_gpus, test_other_uses, test_other_records, test_other_states, test_display_textures, test_kinds, test_draws, test_pipelines, test_continued, test_places, test_passes, test_descriptions,
                                              test_links, test_failures, test_refused, test_frames, test_short_gamma, test_queued};
         for (uint32_t i = 0; i < sizeof tests / sizeof *tests; i++) @autoreleasepool { tests[i](r); }
     }
