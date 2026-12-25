@@ -461,9 +461,10 @@ static void test_connections(void) {
         CHECK(fds[i] >= 0);
     }
     int fd = dial();
+    uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start; /* without the wait for an answer that does not come */
     int status = read_reply(fd);
     close(fd);
-    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < HV_SHARE_QUIET_SECONDS * 1000000000ull) CHECK(status == 503);
+    if (took < HV_SHARE_QUIET_SECONDS * 1000000000ull) CHECK(status == 503);
     else printf("skipped: a full server refuses (this Mac was too slow to fill it)\n");
     /* When they have been quiet for long, a new one gets in. */
     sleep(HV_SHARE_QUIET_SECONDS + 1);
