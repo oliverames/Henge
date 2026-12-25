@@ -6,7 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -401,11 +401,11 @@ static void test_listing(void) {
 
 /* ---- connections ---- */
 
-static uint64_t footprint(void) {
-    task_vm_info_data_t info;
-    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
-    return info.phys_footprint;
+/* What is allocated now. The process's footprint also has freed memory that the system keeps for a while. */
+static uint64_t allocated(void) {
+    malloc_statistics_t info;
+    malloc_zone_statistics(NULL, &info);
+    return info.size_in_use;
 }
 
 static void test_clipboard_memory(void) {
@@ -413,16 +413,16 @@ static void test_clipboard_memory(void) {
     static char piece[MB];
     memset(piece, 'x', sizeof piece);
     static const char head[] = "PUT /.henge/clipboard HTTP/1.1\r\nContent-Length: 16777216\r\n\r\n";
-    uint64_t before = footprint();
+    uint64_t before = allocated();
     int fds[SENDERS];
     for (int i = 0; i < SENDERS; i++) { /* 15 MB of 16, and then nothing */
         fds[i] = dial();
         CHECK(send_bytes(fds[i], head, sizeof head - 1) == 0);
         for (int k = 0; k < 15; k++) send_bytes(fds[i], piece, sizeof piece);
     }
-    uint64_t after = footprint();
-    if (after > before + 300 * (uint64_t)MB) fprintf(stderr, "footprint: %llu -> %llu\n", (unsigned long long)before, (unsigned long long)after);
-    CHECK(after <= before + 300 * (uint64_t)MB); /* all of them would be 600 MB */
+    uint64_t after = allocated();
+    printf("%d clipboards at once: %llu -> %llu bytes allocated\n", SENDERS, (unsigned long long)before, (unsigned long long)after);
+    CHECK(after <= before + 100 * (uint64_t)MB); /* one is 16 MB; all of them would be 600 MB */
     CHECK(ask("PUT", "/.henge/clipboard", "", "hello") == 204);
     char *text = hv_share_take_clipboard();
     CHECK(text && strcmp(text, "hello") == 0);
